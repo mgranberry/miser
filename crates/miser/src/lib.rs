@@ -156,7 +156,11 @@ mod tests {
         let mut est = RtcMarginEstimator::new(policy);
         let mut period = 1_000_000u32;
         for i in 1..=305u32 {
-            let next = if i % 2 == 0 { period + 800 } else { period - 800 };
+            let next = if i % 2 == 0 {
+                period + 800
+            } else {
+                period - 800
+            };
             let _ = est.observe_at(i * 1_000, period, next, 5_000);
             period = next;
         }
@@ -189,7 +193,10 @@ mod tests {
         assert!(wp.overlap.contains(0));
         assert!(!wp.post_wake.contains(3));
         assert_eq!(sched.stats(3).unwrap().skipped_budget, 1);
-        assert_eq!(sched.record_completion(0, 1_000, 350), HookOutcome::Completed);
+        assert_eq!(
+            sched.record_completion(0, 1_000, 350),
+            HookOutcome::Completed
+        );
         assert!(clk.record_rc_cal(16_384_000));
 
         let mut words = [0u32; RTC_CLOCK_RETENTION_WORDS];
@@ -259,7 +266,10 @@ mod tests {
         for pin in [43u8, 13, 3, 5, 4, 25] {
             assert_ne!(mask & (1u64 << pin), 0);
         }
-        assert_eq!(mask, (1u64 << 43) | (1u64 << 13) | (1u64 << 3) | (1u64 << 5) | (1u64 << 4) | (1u64 << 25));
+        assert_eq!(
+            mask,
+            (1u64 << 43) | (1u64 << 13) | (1u64 << 3) | (1u64 << 5) | (1u64 << 4) | (1u64 << 25)
+        );
 
         let mut tracker = IdleSleepTracker::new();
         assert!(!tracker.tick(5_000, false, 4_000, 60, 10));

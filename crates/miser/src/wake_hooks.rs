@@ -268,11 +268,8 @@ const fn has_headroom(
     safety_margin_us: u32,
     radio_headroom_us: Option<u32>,
 ) -> bool {
-    let req = required_headroom_for_budget(
-        spec.min_radio_headroom_us,
-        spec.budget_us,
-        safety_margin_us,
-    );
+    let req =
+        required_headroom_for_budget(spec.min_radio_headroom_us, spec.budget_us, safety_margin_us);
     if req == 0 {
         return true;
     }

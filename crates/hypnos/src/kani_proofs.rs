@@ -78,7 +78,10 @@ fn proof_aligned_chunk_bounds_nor_preservation_and_max_three_writes() {
     let c4 = check_aligned_chunk_len::<4>();
     let c11 = check_aligned_chunk_len::<11>();
     assert!(c1 <= 1 && c4 <= 2 && c11 <= 3);
-    kani::cover!(c11 == 3, "unaligned write batches into prefix + middle + tail");
+    kani::cover!(
+        c11 == 3,
+        "unaligned write batches into prefix + middle + tail"
+    );
 }
 
 /// Proof #2: `valid_geometry` and `checked_offset_addr` exact widened-integer overflow fencing.
@@ -101,9 +104,8 @@ fn proof_flash_adapter_geometry_and_checked_addr_overflow_fencing() {
     if !in_sector {
         assert!(res == Err(StorageError::OutOfBounds));
     } else {
-        let wide_addr = (base_offset as u128)
-            + (sector as u128) * (SECTOR_SIZE as u128)
-            + (offset as u128);
+        let wide_addr =
+            (base_offset as u128) + (sector as u128) * (SECTOR_SIZE as u128) + (offset as u128);
         if wide_addr > (u32::MAX as u128) {
             assert!(res == Err(StorageError::OutOfBounds));
         } else {
@@ -111,7 +113,10 @@ fn proof_flash_adapter_geometry_and_checked_addr_overflow_fencing() {
         }
     }
 
-    kani::cover!(expected_geom && write_size == 2, "2-byte write granule accepted");
+    kani::cover!(
+        expected_geom && write_size == 2,
+        "2-byte write granule accepted"
+    );
     kani::cover!(
         in_sector && res == Err(StorageError::OutOfBounds),
         "u32 base_offset wraparound rejected"

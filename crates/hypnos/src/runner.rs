@@ -128,7 +128,8 @@ impl<const N: usize> HypnosRunner<N> {
         let finish_ms = Instant::now().as_millis();
         let mut overlap_executed: u8 = 0;
         let mut overlap_deferred: u8 = 0;
-        for &(id, elapsed_us, completed) in &overlap_results[..overlap_recorded.min(overlap_count)] {
+        for &(id, elapsed_us, completed) in &overlap_results[..overlap_recorded.min(overlap_count)]
+        {
             let _ = self
                 .scheduler
                 .record_completion_with_status(id, finish_ms, elapsed_us, completed);

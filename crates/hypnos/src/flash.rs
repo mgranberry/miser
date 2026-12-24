@@ -194,7 +194,9 @@ impl<F: SyncReadNorFlash + SyncNorFlash> NorFlashRegion for SyncNorFlashAdapter<
         let mut scratch = [0xFFu8; WORD_ALIGN];
         let flash = self.flash.get_mut();
         while let Some(chunk) = AlignedChunk::next(addr, remaining, &mut scratch) {
-            flash.write(chunk.address, chunk.bytes).map_err(map_nor_err)?;
+            flash
+                .write(chunk.address, chunk.bytes)
+                .map_err(map_nor_err)?;
             addr += chunk.consumed as u32;
             remaining = &remaining[chunk.consumed..];
         }
@@ -386,7 +388,9 @@ impl AsyncPersistentConfigStore {
         flash: &mut F,
     ) -> Result<u16, StorageError> {
         if self.next_slot >= BOOT_LOG_ENTRIES {
-            let carry = self.streak.min(miser::storage::BOOT_LOOP_DEFAULTS_THRESHOLD);
+            let carry = self
+                .streak
+                .min(miser::storage::BOOT_LOOP_DEFAULTS_THRESHOLD);
             flash.erase_sector(self.boot_sector).await?;
             flash
                 .program_word(self.boot_sector, 0, u32::from_le_bytes(BOOT_LOG_MAGIC))
@@ -402,11 +406,7 @@ impl AsyncPersistentConfigStore {
             self.streak = carry;
         }
         flash
-            .program_word(
-                self.boot_sector,
-                4 + self.next_slot * 4,
-                BOOT_ENTRY_STARTED,
-            )
+            .program_word(self.boot_sector, 4 + self.next_slot * 4, BOOT_ENTRY_STARTED)
             .await?;
         self.next_slot += 1;
         self.streak = self.streak.saturating_add(1);
@@ -434,7 +434,11 @@ impl AsyncPersistentConfigStore {
         Ok(())
     }
 
-    fn probe_slot<F: AsyncNorFlashRegion>(&self, flash: &mut F, sector: usize) -> Option<SlotSummary> {
+    fn probe_slot<F: AsyncNorFlashRegion>(
+        &self,
+        flash: &mut F,
+        sector: usize,
+    ) -> Option<SlotSummary> {
         let mut hdr_raw = [0u8; SLOT_HEADER_LEN];
         if flash.read(sector, 0, &mut hdr_raw).is_err() {
             return None;
@@ -526,9 +530,7 @@ impl AsyncPersistentConfigStore {
         flash
             .program_bytes(target_sector, SLOT_HEADER_LEN, payload)
             .await?;
-        flash
-            .program_bytes(target_sector, 0, &hdr.encode())
-            .await?;
+        flash.program_bytes(target_sector, 0, &hdr.encode()).await?;
 
         if self.probe_slot(flash, target_sector)
             != Some(SlotSummary {

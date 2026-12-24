@@ -110,7 +110,11 @@ mod tests {
         fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
             let f = from as usize;
             let t = to as usize;
-            if f > t || t > self.bytes.len() || !f.is_multiple_of(SECTOR_SIZE) || !t.is_multiple_of(SECTOR_SIZE) {
+            if f > t
+                || t > self.bytes.len()
+                || !f.is_multiple_of(SECTOR_SIZE)
+                || !t.is_multiple_of(SECTOR_SIZE)
+            {
                 return Err(MockErr);
             }
             self.check_tear()?;
@@ -120,7 +124,8 @@ mod tests {
         fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
             let start = offset as usize;
             let end = start.checked_add(bytes.len()).ok_or(MockErr)?;
-            if end > self.bytes.len() || !start.is_multiple_of(4) || !bytes.len().is_multiple_of(4) {
+            if end > self.bytes.len() || !start.is_multiple_of(4) || !bytes.len().is_multiple_of(4)
+            {
                 return Err(MockErr);
             }
             self.check_tear()?;
@@ -260,9 +265,14 @@ mod tests {
     fn sync_and_async_nor_flash_adapters_preserve_neighbors_and_rollback() {
         // Sync adapter: unaligned 100-byte write batches the aligned middle in <= 3 write() calls.
         let mut adapter = SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
-        assert_eq!(miser::storage::NorFlashRegion::sector_count(&adapter), STORE_SECTORS);
+        assert_eq!(
+            miser::storage::NorFlashRegion::sector_count(&adapter),
+            STORE_SECTORS
+        );
         let payload_100 = [0x5Au8; 100];
-        assert!(miser::storage::NorFlashRegion::program_bytes(&mut adapter, 0, 1, &payload_100).is_ok());
+        assert!(
+            miser::storage::NorFlashRegion::program_bytes(&mut adapter, 0, 1, &payload_100).is_ok()
+        );
         let mut readback = [0u8; 104];
         miser::storage::NorFlashRegion::read(&adapter, 0, 0, &mut readback).unwrap();
         assert_eq!(readback[0], 0xFF);
@@ -284,7 +294,8 @@ mod tests {
 
         // Async store roundtrip + rollback on boot streak >= 3.
         block_on(async {
-            let mut flash = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+            let mut flash =
+                AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
             let mut store = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
             store.record_boot_start(&mut flash).await.unwrap();
             let mut buf = [0xAAu8; 64];
@@ -328,7 +339,13 @@ mod tests {
             let mut verify2 = [0u8; 16 + SLOT_HEADER_LEN];
             assert_eq!(
                 store2
-                    .commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, &v2, &mut verify2)
+                    .commit_config(
+                        &mut flash,
+                        BatteryChemistry::LiIon,
+                        3_900,
+                        &v2,
+                        &mut verify2
+                    )
                     .await
                     .unwrap(),
                 (1, 2)
@@ -352,7 +369,8 @@ mod tests {
         });
 
         // Confirm sync PersistentConfigStore works end-to-end directly over SyncNorFlashAdapter!
-        let mut sync_flash = SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+        let mut sync_flash =
+            SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
         let mut sync_store = PersistentConfigStore::open(&mut sync_flash).unwrap();
         sync_store.record_boot_start(&mut sync_flash).unwrap();
         sync_store.mark_boot_healthy(&mut sync_flash).unwrap();
@@ -391,7 +409,13 @@ mod tests {
                 let mut verify_s = [0u8; 128];
                 assert_eq!(
                     sync_st
-                        .commit_config(&mut sync_ad, BatteryChemistry::LiIon, 3_900, &v1, &mut verify_s)
+                        .commit_config(
+                            &mut sync_ad,
+                            BatteryChemistry::LiIon,
+                            3_900,
+                            &v1,
+                            &mut verify_s
+                        )
                         .unwrap(),
                     (0, 1)
                 );
@@ -399,13 +423,21 @@ mod tests {
 
                 async_raw = block_on(async {
                     let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
-                    let mut async_st = AsyncPersistentConfigStore::open(&mut async_ad).await.unwrap();
+                    let mut async_st = AsyncPersistentConfigStore::open(&mut async_ad)
+                        .await
+                        .unwrap();
                     async_st.record_boot_start(&mut async_ad).await.unwrap();
                     async_st.mark_boot_healthy(&mut async_ad).await.unwrap();
                     let mut verify_a = [0u8; 128];
                     assert_eq!(
                         async_st
-                            .commit_config(&mut async_ad, BatteryChemistry::LiIon, 3_900, &v1, &mut verify_a)
+                            .commit_config(
+                                &mut async_ad,
+                                BatteryChemistry::LiIon,
+                                3_900,
+                                &v1,
+                                &mut verify_a
+                            )
                             .await
                             .unwrap(),
                         (0, 1)
@@ -434,7 +466,9 @@ mod tests {
 
                 let (async_res, async_raw) = block_on(async {
                     let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
-                    let mut async_st2 = AsyncPersistentConfigStore::open(&mut async_ad).await.unwrap();
+                    let mut async_st2 = AsyncPersistentConfigStore::open(&mut async_ad)
+                        .await
+                        .unwrap();
                     async_st2.record_boot_start(&mut async_ad).await.unwrap();
                     async_st2.mark_boot_healthy(&mut async_ad).await.unwrap();
                     let mut raw = async_ad.into_inner();
@@ -466,7 +500,9 @@ mod tests {
 
                 let (choice_a, out_a) = block_on(async {
                     let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
-                    let mut async_rec = AsyncPersistentConfigStore::open(&mut async_ad).await.unwrap();
+                    let mut async_rec = AsyncPersistentConfigStore::open(&mut async_ad)
+                        .await
+                        .unwrap();
                     let mut out = [0u8; 128];
                     let choice = async_rec.load_active(&mut async_ad, &mut out).await;
                     assert_eq!(sync_rec.boot_streak(), async_rec.boot_streak());
@@ -505,25 +541,41 @@ mod tests {
         let mut async_ad = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
 
         // Populate Slot A (seq 1) and Slot B (seq 2) in both stores.
-        for (payload, expected_slot, expected_seq) in [(&v1[..], 0usize, 1u32), (&v2_unaligned[..], 1usize, 2u32)] {
+        for (payload, expected_slot, expected_seq) in
+            [(&v1[..], 0usize, 1u32), (&v2_unaligned[..], 1usize, 2u32)]
+        {
             let mut st_s = PersistentConfigStore::open(&mut sync_ad).unwrap();
             st_s.record_boot_start(&mut sync_ad).unwrap();
             st_s.mark_boot_healthy(&mut sync_ad).unwrap();
             let mut ver_s = [0u8; 128];
             assert_eq!(
-                st_s.commit_config(&mut sync_ad, BatteryChemistry::LiIon, 3_900, payload, &mut ver_s)
-                    .unwrap(),
+                st_s.commit_config(
+                    &mut sync_ad,
+                    BatteryChemistry::LiIon,
+                    3_900,
+                    payload,
+                    &mut ver_s
+                )
+                .unwrap(),
                 (expected_slot, expected_seq)
             );
             block_on(async {
-                let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad).await.unwrap();
+                let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad)
+                    .await
+                    .unwrap();
                 st_a.record_boot_start(&mut async_ad).await.unwrap();
                 st_a.mark_boot_healthy(&mut async_ad).await.unwrap();
                 let mut ver_a = [0u8; 128];
                 assert_eq!(
-                    st_a.commit_config(&mut async_ad, BatteryChemistry::LiIon, 3_900, payload, &mut ver_a)
-                        .await
-                        .unwrap(),
+                    st_a.commit_config(
+                        &mut async_ad,
+                        BatteryChemistry::LiIon,
+                        3_900,
+                        payload,
+                        &mut ver_a
+                    )
+                    .await
+                    .unwrap(),
                     (expected_slot, expected_seq)
                 );
             });
@@ -536,8 +588,13 @@ mod tests {
             let choice_s = st_s.load_active(&sync_ad, &mut out_s);
 
             block_on(async {
-                let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad).await.unwrap();
-                assert_eq!(st_a.record_boot_start(&mut async_ad).await.unwrap(), crash_boot);
+                let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    st_a.record_boot_start(&mut async_ad).await.unwrap(),
+                    crash_boot
+                );
                 let mut out_a = [0u8; 128];
                 let choice_a = st_a.load_active(&mut async_ad, &mut out_a).await;
                 assert_eq!(choice_s, choice_a);

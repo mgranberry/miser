@@ -379,16 +379,8 @@ pub struct SlotSummary {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigLoadChoice {
-    Primary {
-        sector: usize,
-        seq: u32,
-        len: usize,
-    },
-    Rollback {
-        sector: usize,
-        seq: u32,
-        len: usize,
-    },
+    Primary { sector: usize, seq: u32, len: usize },
+    Rollback { sector: usize, seq: u32, len: usize },
     CompiledDefaults,
 }
 

@@ -1,14 +1,14 @@
 //! ESP32-C3 `UsbWakeLock`, `esp-rtos` auto light-sleep, pad-hold, latch release, charger
 //! helpers, idle leak audit, timed deep sleep keeping `RTC_FAST` powered, and software reset.
 
-use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin, Pull};
 #[cfg(feature = "rtos")]
 use esp_hal::gpio::{Event, Input, WakeupConfig};
+use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin, Pull};
 use esp_hal::peripherals::{GPIO, LPWR};
 use miser::dormant::{IdleAuditReport, IdleLeakFlags};
-use miser::sleep_plan::{ChargerConfig, InputPull, PowerLatchMode, SleepHoldPin};
 #[cfg(feature = "rtos")]
 use miser::sleep_plan::SleepPinPlan;
+use miser::sleep_plan::{ChargerConfig, InputPull, PowerLatchMode, SleepHoldPin};
 
 #[cfg(feature = "rtos")]
 use esp_hal::rtc_cntl::{
@@ -248,13 +248,23 @@ pub fn audit_idle_peripherals(
     if switched_rail {
         let gpio = GPIO::regs();
         if spi_sck <= ESP32C3_MAX_PIN
-            && gpio.func_out_sel_cfg(usize::from(spi_sck)).read().out_sel().bits() != 0x80
+            && gpio
+                .func_out_sel_cfg(usize::from(spi_sck))
+                .read()
+                .out_sel()
+                .bits()
+                != 0x80
         {
             raw_detail |= 1 << 0;
             leaks.set(IdleLeakFlags::SPIM);
         }
         if spi_mosi <= ESP32C3_MAX_PIN
-            && gpio.func_out_sel_cfg(usize::from(spi_mosi)).read().out_sel().bits() != 0x80
+            && gpio
+                .func_out_sel_cfg(usize::from(spi_mosi))
+                .read()
+                .out_sel()
+                .bits()
+                != 0x80
         {
             raw_detail |= 1 << 1;
             leaks.set(IdleLeakFlags::SPIM);

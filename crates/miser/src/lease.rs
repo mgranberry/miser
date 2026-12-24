@@ -313,12 +313,10 @@ impl AtomicSlotGuard {
                 prev_gen + 1
             };
             let next_state = (next_gen << 1) | 1;
-            match self.state.compare_exchange(
-                cur,
-                next_state,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .state
+                .compare_exchange(cur, next_state, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => {
                     let nz = match NonZeroU32::new(next_gen) {
                         Some(v) => v,
@@ -337,12 +335,9 @@ impl AtomicSlotGuard {
     fn release_generation(&self, generation: NonZeroU32) {
         let expected = (generation.get() << 1) | 1;
         let unlocked = generation.get() << 1;
-        let _ = self.state.compare_exchange(
-            expected,
-            unlocked,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ =
+            self.state
+                .compare_exchange(expected, unlocked, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 

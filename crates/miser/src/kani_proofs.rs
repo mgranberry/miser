@@ -26,8 +26,7 @@ use crate::storage::{
     plan_slot_commit, select_active_slot, step_boot_streak, BootLog, ConfigLoadChoice,
     FailedSectors, NorFlashRegion, PersistentConfigStore, SlotHeader, SlotSummary, StorageError,
     WordProgram, BOOT_ENTRY_ERASED, BOOT_ENTRY_HEALTHY, BOOT_LOG_ENTRIES,
-    BOOT_LOOP_DEFAULTS_THRESHOLD, BOOT_LOOP_THRESHOLD, SECTOR_SIZE, SLOT_HEADER_LEN,
-    STORE_SECTORS,
+    BOOT_LOOP_DEFAULTS_THRESHOLD, BOOT_LOOP_THRESHOLD, SECTOR_SIZE, SLOT_HEADER_LEN, STORE_SECTORS,
 };
 use crate::tlv::{TlvError, TlvReader, TlvWriter};
 use crate::wake_hooks::{
@@ -186,10 +185,26 @@ fn proof_sleep_lock_nested_light_and_deep_guards() {
     let hl2: bool = kani::any();
 
     {
-        let gd1 = if hd1 { Some(lock.acquire_no_deep_sleep()) } else { None };
-        let gd2 = if hd2 { Some(lock.acquire_no_deep_sleep()) } else { None };
-        let gl1 = if hl1 { Some(lock.acquire_no_light_sleep()) } else { None };
-        let gl2 = if hl2 { Some(lock.acquire_no_light_sleep()) } else { None };
+        let gd1 = if hd1 {
+            Some(lock.acquire_no_deep_sleep())
+        } else {
+            None
+        };
+        let gd2 = if hd2 {
+            Some(lock.acquire_no_deep_sleep())
+        } else {
+            None
+        };
+        let gl1 = if hl1 {
+            Some(lock.acquire_no_light_sleep())
+        } else {
+            None
+        };
+        let gl2 = if hl2 {
+            Some(lock.acquire_no_light_sleep())
+        } else {
+            None
+        };
 
         assert!(lock.can_light_sleep() == !(hl1 || hl2));
         assert!(lock.can_deep_sleep() == !(hl1 || hl2 || hd1 || hd2));
@@ -200,7 +215,9 @@ fn proof_sleep_lock_nested_light_and_deep_guards() {
         drop(gd2);
         drop(gl2);
     }
-    assert!(lock.can_deep_sleep() && lock.active_light_guards() == 0 && lock.active_deep_guards() == 0);
+    assert!(
+        lock.can_deep_sleep() && lock.active_light_guards() == 0 && lock.active_deep_guards() == 0
+    );
     kani::cover!(hd1 && hd2 && !hl1 && !hl2, "deep-only allows light sleep");
     kani::cover!(hl1 && hl2, "nested light inhibits all sleep");
 }
@@ -226,9 +243,15 @@ fn proof_wake_scheduler_headroom_exempt_budget_aging_and_overruns() {
     let headroom: u32 = kani::any();
     let is_overlap: bool = kani::any();
     kani::assume(safety_margin <= 5_000 && wake_budget <= 5_000);
-    kani::assume(budget_us > 0 && budget_us <= 5_000 && min_headroom <= 5_000 && headroom <= 15_000);
+    kani::assume(
+        budget_us > 0 && budget_us <= 5_000 && min_headroom <= 5_000 && headroom <= 15_000,
+    );
 
-    let phase = if is_overlap { WakePhase::Overlap } else { WakePhase::PostWake };
+    let phase = if is_overlap {
+        WakePhase::Overlap
+    } else {
+        WakePhase::PostWake
+    };
     let mut sched = WakeScheduler::<2>::new(wake_budget, safety_margin);
     assert!(sched.register(HookSpec {
         id: 2,
@@ -298,7 +321,10 @@ fn proof_wake_scheduler_headroom_exempt_budget_aging_and_overruns() {
     assert!(age_sched.record_completion(2, 600, 150) == HookOutcome::Suspended);
     assert!(age_sched.unsuspend(2));
 
-    kani::cover!(!is_overlap && min_headroom == 0 && !b_ok, "exempt hook bounded by wake_budget");
+    kani::cover!(
+        !is_overlap && min_headroom == 0 && !b_ok,
+        "exempt hook bounded by wake_budget"
+    );
     kani::cover!(is_overlap && !hr_ok, "overlap bounded by safety margin");
 }
 
@@ -447,13 +473,26 @@ fn proof_tlv_preflight_and_nor_storage_rollback() {
     let seq_b: u32 = kani::any();
     let streak: u16 = kani::any();
     kani::assume(seq_a > 0 && seq_b > 0);
-    let sa = Some(SlotSummary { seq: seq_a, len: 16 });
-    let sb = Some(SlotSummary { seq: seq_b, len: 16 });
+    let sa = Some(SlotSummary {
+        seq: seq_a,
+        len: 16,
+    });
+    let sb = Some(SlotSummary {
+        seq: seq_b,
+        len: 16,
+    });
     let sel = select_active_slot(sa, sb, streak);
     if seq_a == seq_b || streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
-        assert!(sel.choice == ConfigLoadChoice::CompiledDefaults && sel.failed_sectors == FailedSectors::BOTH);
+        assert!(
+            sel.choice == ConfigLoadChoice::CompiledDefaults
+                && sel.failed_sectors == FailedSectors::BOTH
+        );
     } else if streak >= BOOT_LOOP_THRESHOLD {
-        let older = if seq_a > seq_b { PersistentConfigStore::SECTOR_B } else { PersistentConfigStore::SECTOR_A };
+        let older = if seq_a > seq_b {
+            PersistentConfigStore::SECTOR_B
+        } else {
+            PersistentConfigStore::SECTOR_A
+        };
         match sel.choice {
             ConfigLoadChoice::Rollback { sector, .. } => assert!(sector == older),
             _ => panic!("must rollback"),
@@ -467,8 +506,14 @@ fn proof_tlv_preflight_and_nor_storage_rollback() {
     } else {
         assert!(commit.is_ok());
     }
-    kani::cover!(streak >= BOOT_LOOP_THRESHOLD && streak < BOOT_LOOP_DEFAULTS_THRESHOLD && seq_a != seq_b, "rollback selected");
-    kani::cover!(seq_a.max(seq_b) == u32::MAX && seq_a != seq_b, "sequence exhausted");
+    kani::cover!(
+        streak >= BOOT_LOOP_THRESHOLD && streak < BOOT_LOOP_DEFAULTS_THRESHOLD && seq_a != seq_b,
+        "rollback selected"
+    );
+    kani::cover!(
+        seq_a.max(seq_b) == u32::MAX && seq_a != seq_b,
+        "sequence exhausted"
+    );
 }
 
 /// Proof #8: `SleepPinPlan` count-clamping, enabled-wake validation, and exact 64-bit retained mask.
@@ -523,9 +568,7 @@ fn proof_sleep_pin_plan_clamping_and_retained_mask() {
     let has_wake_47 = has_wake && wake_pin <= 47;
     let has_latch = !matches!(plan.power_latch, PowerLatchMode::None);
     assert!(plan.can_enter_deep_sleep() == (has_wake || has_analog || has_latch));
-    assert!(
-        plan.can_enter_deep_sleep_for_max_pin(47) == (has_wake_47 || has_analog || has_latch)
-    );
+    assert!(plan.can_enter_deep_sleep_for_max_pin(47) == (has_wake_47 || has_analog || has_latch));
 
     let mut expected_mask = 0u64;
     if rail_pin < 64 {
@@ -579,10 +622,16 @@ fn proof_idle_sleep_tracker_and_adaptive_cadence() {
         && t1 >= min_wake_ms;
     assert!(r1 == expect_r1);
     let r2 = tracker.tick(t2, false, timeout_ms, deep_s, min_wake_s);
-    let expect_idle2 = if stay_awake { t2 } else { t1.saturating_add(t2) };
+    let expect_idle2 = if stay_awake {
+        t2
+    } else {
+        t1.saturating_add(t2)
+    };
     let expect_up2 = t1.saturating_add(t2);
-    let expect_r2 =
-        deep_s > 0 && timeout_ms > 0 && expect_idle2 >= u32::from(timeout_ms) && expect_up2 >= min_wake_ms;
+    let expect_r2 = deep_s > 0
+        && timeout_ms > 0
+        && expect_idle2 >= u32::from(timeout_ms)
+        && expect_up2 >= min_wake_ms;
     assert!(r2 == expect_r2);
 
     let fast_ms: u32 = kani::any();
