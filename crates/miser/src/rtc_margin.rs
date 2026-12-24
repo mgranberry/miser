@@ -1,0 +1,437 @@
+//! Calibrated RC oscillator drift estimator (2-bit packed rolling epochs) and staged guard tracker.
+
+const EPOCH: u16 = 8192;
+const WIDTH: u32 = 2000;
+const LAST: usize = 31;
+pub const RC_CALIBRATED_FLOOR_PPM: u32 = 5_000;
+pub const RC_STOCK_FALLBACK_PPM: u32 = 70_000;
+const QUIET: u8 = 32;
+
+pub const DEFAULT_OBSERVE_MAX_GAP_MS: u32 = 65_000;
+pub const CALIBRATED_GUARD_REFRESH_US: u64 = 25_000_000;
+pub const CALIBRATED_GUARD_HARD_EXPIRY_US: u64 = 35_000_000;
+pub const CALIBRATED_GUARD_RETRY_US: u64 = 2_000_000;
+pub const RTC_MARGIN_PAYLOAD_WORDS: usize = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    P99,
+    P999,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confidence {
+    C95,
+    C99,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcPolicy {
+    pub coverage: Coverage,
+    pub confidence: Confidence,
+}
+
+impl RtcPolicy {
+    pub const fn thresholds(self) -> [u16; 2] {
+        match (self.coverage, self.confidence) {
+            (Coverage::P99, Confidence::C95) => [299, 473],
+            (Coverage::P99, Confidence::C99) => [459, 662],
+            (Coverage::P999, Confidence::C95) => [2995, 4742],
+            (Coverage::P999, Confidence::C99) => [4603, 6636],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Epoch {
+    /// 32 × 2-bit saturating bin counts (`0..=3` per bin, 8 B total).
+    bins: u64,
+    count: u16,
+    sum: i32,
+    squares: u64,
+}
+
+impl Epoch {
+    const fn empty() -> Self {
+        Self {
+            bins: 0,
+            count: 0,
+            sum: 0,
+            squares: 0,
+        }
+    }
+
+    #[inline]
+    const fn bin_get(&self, i: usize) -> u8 {
+        ((self.bins >> (i * 2)) & 0b11) as u8
+    }
+
+    #[inline]
+    fn bin_inc(&mut self, i: usize) {
+        let shift = i * 2;
+        let cur = (self.bins >> shift) & 0b11;
+        if cur < 3 {
+            self.bins = (self.bins & !(0b11u64 << shift)) | ((cur + 1) << shift);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FastEnvelope {
+    recent: [u16; 8],
+    next: usize,
+    ppm: u32,
+}
+
+impl FastEnvelope {
+    const fn empty() -> Self {
+        Self {
+            recent: [0; 8],
+            next: 0,
+            ppm: 0,
+        }
+    }
+
+    fn push(&mut self, magnitude: u16) {
+        self.recent[self.next] = magnitude;
+        self.next = (self.next + 1) % self.recent.len();
+        let mut peak = 0u32;
+        let mut i = 0;
+        while i < self.recent.len() {
+            let v = self.recent[i] as u32;
+            if v > peak {
+                peak = v;
+            }
+            i += 1;
+        }
+        let target = (2 * peak + WIDTH).clamp(RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM);
+        self.ppm = target.max(self.ppm.saturating_sub(5_000));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcEstimate {
+    pub fast_ppm: Option<u32>,
+    pub samples: u16,
+    pub signed_sum_ppm: i64,
+    pub sum_squares_ppm2: u64,
+    pub margin_ppm: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcMarginEstimator {
+    policy: RtcPolicy,
+    fast: FastEnvelope,
+    current: Epoch,
+    previous: Epoch,
+    margin: u32,
+    quiet: u8,
+    previous_period: u32,
+    previous_ms: u32,
+}
+
+impl RtcMarginEstimator {
+    pub const fn new(policy: RtcPolicy) -> Self {
+        Self {
+            policy,
+            fast: FastEnvelope::empty(),
+            current: Epoch::empty(),
+            previous: Epoch::empty(),
+            margin: RC_STOCK_FALLBACK_PPM,
+            quiet: 0,
+            previous_period: 0,
+            previous_ms: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.policy);
+    }
+
+    pub fn observe_at(&mut self, now_ms: u32, old: u32, new: u32, max_gap_ms: u32) -> RtcEstimate {
+        if self.previous_period != 0
+            && (self.previous_period != old
+                || !(1..=max_gap_ms).contains(&now_ms.wrapping_sub(self.previous_ms)))
+        {
+            self.reset();
+        }
+        self.previous_ms = now_ms;
+        self.previous_period = new;
+        self.observe(old, new)
+    }
+
+    pub fn observe(&mut self, old: u32, new: u32) -> RtcEstimate {
+        if old == 0 || new == 0 {
+            self.reset();
+            return self.estimate();
+        }
+        let magnitude = (u64::from(old.abs_diff(new)) * 1_000_000).div_ceil(u64::from(old));
+        let bin = magnitude.div_ceil(u64::from(WIDTH)).min(LAST as u64) as usize;
+        if self.current.count == EPOCH {
+            self.previous = self.current;
+            self.current = Epoch::empty();
+        }
+        if bin == LAST {
+            self.reset();
+            self.current.bin_inc(LAST);
+            return self.estimate();
+        }
+        self.fast.push(magnitude as u16);
+        let epoch = &mut self.current;
+        epoch.bin_inc(bin);
+        epoch.count += 1;
+        epoch.sum += if new < old {
+            -(magnitude as i32)
+        } else {
+            magnitude as i32
+        };
+        epoch.squares += magnitude * magnitude;
+
+        let n = epoch.count + self.previous.count;
+        let [first, second] = self.policy.thresholds();
+        if n >= first {
+            let mut skip = u16::from(n >= second);
+            let mut rank = LAST;
+            let mut idx = LAST;
+            while idx > 0 {
+                idx -= 1;
+                let count = u16::from(epoch.bin_get(idx)) + u16::from(self.previous.bin_get(idx));
+                if count > skip {
+                    rank = idx;
+                    break;
+                }
+                skip -= count;
+            }
+            let target = ((rank.max(bin) as u32 + 1) * WIDTH).max(RC_CALIBRATED_FLOOR_PPM);
+            if target >= self.margin {
+                self.margin = target;
+                self.quiet = 0;
+            } else {
+                self.quiet += 1;
+                if self.quiet == QUIET {
+                    self.margin = target.max(self.margin - WIDTH);
+                    self.quiet = 0;
+                }
+            }
+        }
+        self.estimate()
+    }
+
+    pub const fn estimate(&self) -> RtcEstimate {
+        let samples = self.current.count + self.previous.count;
+        RtcEstimate {
+            fast_ppm: if samples >= 4 && self.fast.ppm < RC_STOCK_FALLBACK_PPM {
+                Some(self.fast.ppm)
+            } else {
+                None
+            },
+            samples,
+            signed_sum_ppm: (self.current.sum as i64) + (self.previous.sum as i64),
+            sum_squares_ppm2: self.current.squares.saturating_add(self.previous.squares),
+            margin_ppm: if self.margin < RC_STOCK_FALLBACK_PPM {
+                Some(self.margin)
+            } else {
+                None
+            },
+        }
+    }
+
+    pub const fn effective_ppm(&self) -> u32 {
+        let est = self.estimate();
+        if let Some(m) = est.margin_ppm {
+            m
+        } else if let Some(f) = est.fast_ppm {
+            f
+        } else {
+            RC_STOCK_FALLBACK_PPM
+        }
+    }
+
+    pub const fn policy(&self) -> RtcPolicy {
+        self.policy
+    }
+
+    pub fn encode_retention_payload(&self) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
+        let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
+        let fast_next = (self.fast.next & 0x07) as u8;
+        payload[0] = u32::from(encode_policy_bits(self.policy))
+            | (u32::from(self.quiet) << 8)
+            | (u32::from(fast_next) << 16);
+        payload[1] = self.margin;
+        payload[2] = self.fast.ppm;
+
+        let mut i = 0usize;
+        while i < 4 {
+            let lo = u32::from(self.fast.recent[i * 2]);
+            let hi = u32::from(self.fast.recent[i * 2 + 1]);
+            payload[3 + i] = lo | (hi << 16);
+            i += 1;
+        }
+        write_epoch(&self.current, &mut payload, 7);
+        write_epoch(&self.previous, &mut payload, 13);
+        payload
+    }
+
+    pub fn decode_retention_payload(
+        payload: &[u32; RTC_MARGIN_PAYLOAD_WORDS],
+        expected_policy: RtcPolicy,
+    ) -> Option<Self> {
+        let meta = payload[0];
+        let policy_bits = (meta & 0xFF) as u8;
+        let quiet = ((meta >> 8) & 0xFF) as u8;
+        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        if (meta >> 24) != 0 || policy_bits != encode_policy_bits(expected_policy) || fast_next >= 8
+        {
+            return None;
+        }
+        let margin = payload[1];
+        let fast_ppm = payload[2];
+        if margin > RC_STOCK_FALLBACK_PPM || fast_ppm > RC_STOCK_FALLBACK_PPM {
+            return None;
+        }
+
+        let mut recent = [0u16; 8];
+        let mut r = 0usize;
+        while r < 4 {
+            let w = payload[3 + r];
+            recent[r * 2] = (w & 0xFFFF) as u16;
+            recent[r * 2 + 1] = (w >> 16) as u16;
+            r += 1;
+        }
+        let current = read_epoch(payload, 7)?;
+        let previous = read_epoch(payload, 13)?;
+
+        Some(Self {
+            policy: expected_policy,
+            fast: FastEnvelope {
+                recent,
+                next: fast_next,
+                ppm: fast_ppm,
+            },
+            current,
+            previous,
+            margin,
+            quiet,
+            previous_period: 0,
+            previous_ms: 0,
+        })
+    }
+}
+
+const fn encode_policy_bits(policy: RtcPolicy) -> u8 {
+    let cov = match policy.coverage {
+        Coverage::P99 => 0u8,
+        Coverage::P999 => 1u8,
+    };
+    let conf = match policy.confidence {
+        Confidence::C95 => 0u8,
+        Confidence::C99 => 1u8,
+    };
+    cov | (conf << 1)
+}
+
+fn write_epoch(epoch: &Epoch, dst: &mut [u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) {
+    dst[base] = epoch.bins as u32;
+    dst[base + 1] = (epoch.bins >> 32) as u32;
+    dst[base + 2] = u32::from(epoch.count);
+    dst[base + 3] = epoch.sum as u32;
+    dst[base + 4] = epoch.squares as u32;
+    dst[base + 5] = (epoch.squares >> 32) as u32;
+}
+
+fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoch> {
+    let bins = u64::from(src[base]) | (u64::from(src[base + 1]) << 32);
+    let count_word = src[base + 2];
+    if count_word > u32::from(EPOCH) {
+        return None;
+    }
+    let count = count_word as u16;
+    let mut non_overflow_sum: u32 = 0;
+    let mut i = 0usize;
+    while i < LAST {
+        non_overflow_sum += ((bins >> (i * 2)) & 0b11) as u32;
+        i += 1;
+    }
+    if non_overflow_sum > u32::from(count) {
+        return None;
+    }
+    let sum = src[base + 3] as i32;
+    let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    let max_mag = (LAST as u64) * u64::from(WIDTH);
+    let max_sum = u64::from(count) * max_mag;
+    let max_squares = u64::from(count) * (max_mag * max_mag);
+    if u64::from(sum.unsigned_abs()) > max_sum || squares > max_squares {
+        return None;
+    }
+    Some(Epoch {
+        bins,
+        count,
+        sum,
+        squares,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CalibratedGuardState {
+    installed_at_us: Option<u64>,
+    pending_requested_us: Option<u64>,
+    pending_generation: Option<u32>,
+    idle_enabled: bool,
+}
+
+impl CalibratedGuardState {
+    pub const fn new() -> Self {
+        Self {
+            installed_at_us: None,
+            pending_requested_us: None,
+            pending_generation: None,
+            idle_enabled: false,
+        }
+    }
+
+    pub fn record_staged(&mut self, now_us: u64, current_generation: u32) {
+        self.pending_requested_us = Some(now_us);
+        self.pending_generation = Some(current_generation);
+    }
+
+    pub fn sync(&mut self, now_us: u64, current_generation: u32, idle_guard: bool) -> Option<u64> {
+        if !idle_guard {
+            *self = Self::new();
+            return None;
+        }
+        self.idle_enabled = true;
+        if let Some(pending_gen) = self.pending_generation {
+            if pending_gen != current_generation {
+                self.installed_at_us = self.pending_requested_us;
+                self.pending_generation = None;
+                self.pending_requested_us = None;
+            }
+        }
+        let installed_at = self.installed_at_us?;
+        let elapsed = now_us.saturating_sub(installed_at);
+        if elapsed >= CALIBRATED_GUARD_HARD_EXPIRY_US {
+            self.installed_at_us = None;
+            return None;
+        }
+        Some(CALIBRATED_GUARD_HARD_EXPIRY_US - elapsed)
+    }
+
+    pub fn is_measurement_due(&self, now_us: u64) -> bool {
+        if !self.idle_enabled {
+            return false;
+        }
+        if let Some(pending_req) = self.pending_requested_us {
+            return now_us.saturating_sub(pending_req) >= CALIBRATED_GUARD_RETRY_US;
+        }
+        match self.installed_at_us {
+            None => true,
+            Some(installed_at) => {
+                now_us.saturating_sub(installed_at) >= CALIBRATED_GUARD_REFRESH_US
+            }
+        }
+    }
+
+    pub fn needs_refresh(&self, now_us: u64) -> bool {
+        self.is_measurement_due(now_us)
+    }
+}

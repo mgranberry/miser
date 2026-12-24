@@ -1,0 +1,21 @@
+[package]
+name = "hypnos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Chip-agnostic #![no_std] Embassy async runtime shim over miser power-hygiene primitives"
+
+[dependencies]
+miser = { path = "../miser", default-features = false }
+embassy-time = "0.5"
+embassy-sync = "0.8"
+embassy-futures = "0.1"
+embedded-hal-async = "1.0"
+embedded-storage = "0.3"
+embedded-storage-async = "0.4"
+
+[dev-dependencies]
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

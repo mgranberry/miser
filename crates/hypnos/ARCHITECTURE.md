@@ -1,0 +1,61 @@
+# `hypnos` Crate Architecture & Ownership Registry
+
+Layer 1 chip-agnostic `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]` Embassy async runtime shim over [`miser`](../miser/ARCHITECTURE.md).
+
+Follows the [workspace guardrails](../../AGENTS.md) and [crate guardrails](AGENTS.md).
+
+**Single source of truth** — Scheduling policy, headroom math, sleep locks, claim tokens, and `"MHCF"`/`"MHB1"` boot-streak/slot-selection rules originate solely in [`miser`](../miser/ARCHITECTURE.md); `hypnos` adds only Embassy async executors, `embedded-storage` adapters, and platform trait contracts.
+
+## Ownership & Responsibility Registry
+
+| Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / External Effects |
+| --- | --- | --- | --- | --- |
+| Crate root & host async tests | [`src/lib.rs`](src/lib.rs) | Stateless module root | None | Re-exports `miser` and exposes `claim`, `flash`, `hal`, `runner` |
+| Platform hardware contracts | [`src/hal.rs`](src/hal.rs) (`CpuClockControl`, `RcCalibrator`, `DeepSleepExecutor`, `HypnosPlatform`) | Trait contracts (stateless) | Implemented by `hypnos-nrf`, `hypnos-esp`, and board crates | Decouples clock tiering, RC measurement, idle audits, and sleep-hold pins from silicon |
+| Mutex-guarded claim window | [`src/claim.rs`](src/claim.rs) (`SharedClaimWindow`) | `Mutex<M, RefCell<ClaimWindow>>` | `begin`, `complete`, `cancel`, `reset` | Coordinates move-only `ClaimToken` issuance/fencing across Embassy tasks |
+| Forced-awake async scheduler runner | [`src/runner.rs`](src/runner.rs) (`WakeCycleReport`, `HypnosRunner`) | `WakeScheduler<N>`, `WakeQueue` | `register`, `unregister`, `defer`, `run_forced_wake` | Acquires `SleepLock::acquire_no_light_sleep()`, joins `Overlap` hooks with mandatory work, re-checks headroom before each `PostWake` hook, and waits for deep-sleep windows |
+| Sync & async NOR flash adapters + async `"MHCF"`/`"MHB1"` store | [`src/flash.rs`](src/flash.rs) (`SyncNorFlashAdapter`, `AsyncNorFlashRegion`, `AsyncNorFlashAdapter`, `AsyncPersistentConfigStore`) | Validated `base_offset` + `BootLog` cursor `(next_slot, streak)`, `failed_sectors`, `committed_this_boot` | `open`, `record_boot_start`, `load_active`, `mark_boot_healthy`, `commit_config` | Bridges `embedded-storage` / `embedded-storage-async` with 4-byte `0xFF`-padded writes and reuses `miser::storage` decision functions |
+| Bounded CBMC (`cargo kani`) formal verification suite | [`src/kani_proofs.rs`](src/kani_proofs.rs) | 2 `#[kani::proof]` harnesses | None | Verified via `cargo kani -Z unstable-options -p hypnos --output-format terse --harness-timeout 30s -j4` |
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    Miser["miser (Layer 0 zero-dep state machines)"]
+    Embassy["embassy-time / embassy-sync / embassy-futures / embedded-storage(-async)"]
+
+    subgraph Hypnos["hypnos (Layer 1)"]
+        Hal["hal.rs (CpuClockControl, RcCalibrator, DeepSleepExecutor, HypnosPlatform)"]
+        Claim["claim.rs (SharedClaimWindow<M>)"]
+        Runner["runner.rs (HypnosRunner<N>)"]
+        Flash["flash.rs (Sync/Async adapters + AsyncPersistentConfigStore)"]
+    end
+
+    Layer2["hypnos-nrf / hypnos-esp / board runtimes"]
+
+    Runner --> Miser
+    Runner --> Embassy
+    Claim --> Miser
+    Claim --> Embassy
+    Flash --> Miser
+    Flash --> Embassy
+    Hal --> Miser
+    Layer2 --> Hypnos
+```
+
+## Stateful Flow Lifecycles
+
+| Component | Lifecycle Transitions | Failure / Rollback Guarantee |
+| --- | --- | --- |
+| `HypnosRunner::run_forced_wake` ([`src/runner.rs`](src/runner.rs)) | Acquire `SleepGuard(Light)` -> drain `WakeQueue` -> `plan_opportunistic` -> `join(mandatory, overlap)` (rechecking headroom for `idx > 0`) -> record `overlap_executed` / `overlap_deferred` -> headroom-check & run each `PostWake` -> drop guard | Future cancellation drops `_light_guard` immediately; shrunk headroom defers remaining hooks with `completed = false` |
+| `AsyncPersistentConfigStore` ([`src/flash.rs`](src/flash.rs)) | `open` -> `record_boot_start` -> `load_active` -> `mark_boot_healthy` -> `commit_config` | Payload programmed before `"MHCF"` header, readback CRC verified, single commit per healthy boot |
+| `SharedClaimWindow<M>` ([`src/claim.rs`](src/claim.rs)) | `begin()` -> `is_current(&tok)` -> `complete(tok)` / `cancel()` / `reset()` | Cancelled/reused tokens fail `complete()` without clearing the active claim |
+
+## Invariants & Verification Evidence
+
+| Invariant | Enforcement Mechanism | Evidence | Gaps |
+| --- | --- | --- | --- |
+| `#![no_std]`, zero heap, `#![forbid(unsafe_code)]`, chip-agnostic | Crate attributes in [`src/lib.rs`](src/lib.rs) + [`Cargo.toml`](Cargo.toml) | `cargo clippy -p hypnos --all-targets -- -D warnings` | None |
+| `run_forced_wake` releases `SleepLock` on completion and future cancellation | Lexical `_light_guard` RAII drop | Host test `hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock` | `join(mandatory, overlap_fut)` runs `Overlap` hooks sequentially, does not preempt a slow `Overlap` hook when `mandatory` finishes, and attributes cooperative `mandatory` poll wall-clock time to `Overlap` `elapsed_us`; not yet wired into `rodie` / `lora-mesh` board loops |
+| `AsyncPersistentConfigStore` enforces rollback, torn-write safety & lockstep parity with `PersistentConfigStore` | Reuses `miser::storage::{select_active_slot, plan_slot_commit, step_boot_streak, SlotHeader}` | Host tests `sync_and_async_nor_flash_adapters_preserve_neighbors_and_rollback` and `sync_and_async_config_stores_stay_in_lockstep_across_every_torn_cut_and_crash_loop` | Supports `ERASE_SIZE == 4096` and `WRITE_SIZE in {1, 2, 4}` only (not 8 B / 16 B internal flash controllers such as `nRF54L` / `STM32H7`) |
+| `SyncNorFlashAdapter` / `AsyncNorFlashAdapter` validate geometry, alignment, bounds & batch aligned writes | `valid_geometry`, `checked_offset_addr`, `RefCell<F>` (`SyncNorFlashAdapter`), `AlignedChunk` | Kani proofs `proof_aligned_chunk_bounds_nor_preservation_and_max_three_writes` & `proof_flash_adapter_geometry_and_checked_addr_overflow_fencing` + host tests in [`src/lib.rs`](src/lib.rs) | `SyncNorFlashAdapter::read` returns `Err(VerifyFailed)` only on re-entrant `RefCell` borrow |

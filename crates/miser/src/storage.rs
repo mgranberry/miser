@@ -1,0 +1,713 @@
+//! Rollback-safe 3-sector NOR flash configuration store and 4-byte word-stride boot-loop log.
+
+use crate::battery::{is_battery_safe_for_flash_write, BatteryChemistry};
+use crate::tlv::{crc16_ccitt_false, crc16_ccitt_false_update};
+
+pub const SECTOR_SIZE: usize = 4_096;
+pub const STORE_SECTORS: usize = 3;
+pub const SLOT_HEADER_LEN: usize = 16;
+pub const BOOT_LOG_ENTRIES: usize = 1_023;
+pub const BOOT_LOOP_THRESHOLD: u16 = 3;
+pub const BOOT_LOOP_DEFAULTS_THRESHOLD: u16 = 6;
+
+pub const CONFIG_SLOT_MAGIC: [u8; 4] = *b"MHCF";
+pub const BOOT_LOG_MAGIC: [u8; 4] = *b"MHB1";
+
+pub const BOOT_ENTRY_ERASED: u32 = 0xFFFF_FFFF;
+pub const BOOT_ENTRY_STARTED: u32 = 0xFFFF_FFFE;
+pub const BOOT_ENTRY_HEALTHY: u32 = 0xFFFF_FFFC;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    OutOfBounds,
+    Unaligned,
+    IllegalBitRise,
+    PayloadTooLarge,
+    InvalidHeader,
+    CrcMismatch,
+    LowBattery,
+    UnconfirmedBoot,
+    AlreadyCommittedThisBoot,
+    SequenceExhausted,
+    VerifyFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordProgram;
+
+impl WordProgram {
+    pub const fn can_program(existing: u32, next: u32) -> bool {
+        (next & !existing) == 0
+    }
+
+    pub fn apply(existing: u32, next: u32) -> Result<u32, StorageError> {
+        if !Self::can_program(existing, next) {
+            return Err(StorageError::IllegalBitRise);
+        }
+        Ok(existing & next)
+    }
+}
+
+pub trait NorFlashRegion {
+    fn sector_count(&self) -> usize;
+    fn read(&self, sector: usize, offset: usize, out: &mut [u8]) -> Result<(), StorageError>;
+    fn erase_sector(&mut self, sector: usize) -> Result<(), StorageError>;
+    fn program_word(&mut self, sector: usize, offset: usize, word: u32)
+        -> Result<(), StorageError>;
+    fn program_bytes(
+        &mut self,
+        sector: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StorageError>;
+}
+
+pub struct InMemoryNorFlash<const SECTORS: usize> {
+    data: [[u8; SECTOR_SIZE]; SECTORS],
+}
+
+impl<const SECTORS: usize> Default for InMemoryNorFlash<SECTORS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const SECTORS: usize> InMemoryNorFlash<SECTORS> {
+    pub const fn new() -> Self {
+        Self {
+            data: [[0xFFu8; SECTOR_SIZE]; SECTORS],
+        }
+    }
+}
+
+impl<const SECTORS: usize> NorFlashRegion for InMemoryNorFlash<SECTORS> {
+    fn sector_count(&self) -> usize {
+        SECTORS
+    }
+
+    fn read(&self, sector: usize, offset: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        if sector >= SECTORS || offset.saturating_add(out.len()) > SECTOR_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        out.copy_from_slice(&self.data[sector][offset..offset + out.len()]);
+        Ok(())
+    }
+
+    fn erase_sector(&mut self, sector: usize) -> Result<(), StorageError> {
+        if sector >= SECTORS {
+            return Err(StorageError::OutOfBounds);
+        }
+        let mut i = 0usize;
+        while i < SECTOR_SIZE {
+            self.data[sector][i] = 0xFF;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn program_word(
+        &mut self,
+        sector: usize,
+        offset: usize,
+        word: u32,
+    ) -> Result<(), StorageError> {
+        if sector >= SECTORS || offset.saturating_add(4) > SECTOR_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(StorageError::Unaligned);
+        }
+        let cur_bytes = [
+            self.data[sector][offset],
+            self.data[sector][offset + 1],
+            self.data[sector][offset + 2],
+            self.data[sector][offset + 3],
+        ];
+        let existing = u32::from_le_bytes(cur_bytes);
+        let merged = WordProgram::apply(existing, word)?;
+        self.data[sector][offset..offset + 4].copy_from_slice(&merged.to_le_bytes());
+        Ok(())
+    }
+
+    fn program_bytes(
+        &mut self,
+        sector: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        if sector >= SECTORS || offset.saturating_add(data.len()) > SECTOR_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        let mut i = 0usize;
+        while i < data.len() {
+            if (data[i] & !self.data[sector][offset + i]) != 0 {
+                return Err(StorageError::IllegalBitRise);
+            }
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < data.len() {
+            self.data[sector][offset + j] &= data[j];
+            j += 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotHeader {
+    pub magic: [u8; 4],
+    pub seq: u32,
+    pub payload_len: u16,
+    pub flags: u16,
+    pub crc16: u16,
+    pub reserved: u16,
+}
+
+impl SlotHeader {
+    pub const fn encode(&self) -> [u8; SLOT_HEADER_LEN] {
+        let s = self.seq.to_le_bytes();
+        let pl = self.payload_len.to_le_bytes();
+        let fl = self.flags.to_le_bytes();
+        let c = self.crc16.to_le_bytes();
+        let r = self.reserved.to_le_bytes();
+        [
+            self.magic[0],
+            self.magic[1],
+            self.magic[2],
+            self.magic[3],
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            pl[0],
+            pl[1],
+            fl[0],
+            fl[1],
+            c[0],
+            c[1],
+            r[0],
+            r[1],
+        ]
+    }
+
+    pub fn decode(raw: &[u8; SLOT_HEADER_LEN]) -> Result<Self, StorageError> {
+        let magic = [raw[0], raw[1], raw[2], raw[3]];
+        if magic != CONFIG_SLOT_MAGIC {
+            return Err(StorageError::InvalidHeader);
+        }
+        let seq = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if seq == 0 {
+            return Err(StorageError::InvalidHeader);
+        }
+        let payload_len = u16::from_le_bytes([raw[8], raw[9]]);
+        if payload_len as usize > SECTOR_SIZE - SLOT_HEADER_LEN {
+            return Err(StorageError::PayloadTooLarge);
+        }
+        let flags = u16::from_le_bytes([raw[10], raw[11]]);
+        let crc16 = u16::from_le_bytes([raw[12], raw[13]]);
+        let reserved = u16::from_le_bytes([raw[14], raw[15]]);
+        if flags != 0 || reserved != 0 {
+            return Err(StorageError::InvalidHeader);
+        }
+        Ok(Self {
+            magic,
+            seq,
+            payload_len,
+            flags,
+            crc16,
+            reserved,
+        })
+    }
+}
+
+pub const fn step_boot_streak(streak: u16, word: u32) -> Option<u16> {
+    if word == BOOT_ENTRY_ERASED {
+        None
+    } else if word == BOOT_ENTRY_HEALTHY {
+        Some(0)
+    } else {
+        Some(streak.saturating_add(1))
+    }
+}
+
+pub fn compute_boot_streak_words(words: &[u32]) -> u16 {
+    let mut streak: u16 = 0;
+    let mut i = 0usize;
+    while i < words.len() {
+        match step_boot_streak(streak, words[i]) {
+            None => break,
+            Some(next) => streak = next,
+        }
+        i += 1;
+    }
+    streak
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootLog {
+    sector: usize,
+    next_slot: usize,
+    streak: u16,
+}
+
+impl BootLog {
+    pub fn open<F: NorFlashRegion>(flash: &mut F, sector: usize) -> Result<Self, StorageError> {
+        let mut hdr = [0u8; 4];
+        flash.read(sector, 0, &mut hdr)?;
+        if hdr != BOOT_LOG_MAGIC {
+            flash.erase_sector(sector)?;
+            flash.program_word(sector, 0, u32::from_le_bytes(BOOT_LOG_MAGIC))?;
+            return Ok(Self {
+                sector,
+                next_slot: 0,
+                streak: 0,
+            });
+        }
+
+        let mut used = 0usize;
+        let mut streak: u16 = 0;
+        let mut buf = [0u8; 4];
+        let mut i = 0usize;
+        while i < BOOT_LOG_ENTRIES {
+            flash.read(sector, 4 + i * 4, &mut buf)?;
+            let w = u32::from_le_bytes(buf);
+            match step_boot_streak(streak, w) {
+                None => break,
+                Some(next) => {
+                    streak = next;
+                    used = i + 1;
+                }
+            }
+            i += 1;
+        }
+
+        Ok(Self {
+            sector,
+            next_slot: used,
+            streak,
+        })
+    }
+
+    pub const fn next_slot(&self) -> usize {
+        self.next_slot
+    }
+
+    pub const fn unhealthy_streak(&self) -> u16 {
+        self.streak
+    }
+
+    pub const fn is_boot_healthy(&self) -> bool {
+        self.streak == 0
+    }
+
+    #[cfg(kani)]
+    pub(crate) const fn with_state_for_proof(sector: usize, next_slot: usize, streak: u16) -> Self {
+        Self {
+            sector,
+            next_slot,
+            streak,
+        }
+    }
+
+    pub fn record_boot_start<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<u16, StorageError> {
+        if self.next_slot >= BOOT_LOG_ENTRIES {
+            let carry = self.streak.min(BOOT_LOOP_DEFAULTS_THRESHOLD);
+            flash.erase_sector(self.sector)?;
+            flash.program_word(self.sector, 0, u32::from_le_bytes(BOOT_LOG_MAGIC))?;
+            let mut k = 0usize;
+            while k < carry as usize {
+                flash.program_word(self.sector, 4 + k * 4, BOOT_ENTRY_STARTED)?;
+                k += 1;
+            }
+            self.next_slot = carry as usize;
+            self.streak = carry;
+        }
+        flash.program_word(self.sector, 4 + self.next_slot * 4, BOOT_ENTRY_STARTED)?;
+        self.next_slot += 1;
+        self.streak = self.streak.saturating_add(1);
+        Ok(self.streak)
+    }
+
+    pub fn mark_boot_healthy<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError> {
+        if self.next_slot == 0 {
+            return Ok(());
+        }
+        let idx = self.next_slot - 1;
+        flash.program_word(self.sector, 4 + idx * 4, BOOT_ENTRY_HEALTHY)?;
+        self.streak = 0;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailedSectors(u8);
+
+impl FailedSectors {
+    pub const NONE: Self = Self(0);
+    pub const SLOT_A: Self = Self(1 << PersistentConfigStore::SECTOR_A);
+    pub const SLOT_B: Self = Self(1 << PersistentConfigStore::SECTOR_B);
+    pub const BOTH: Self =
+        Self((1 << PersistentConfigStore::SECTOR_A) | (1 << PersistentConfigStore::SECTOR_B));
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, sector: usize) -> bool {
+        sector < 8 && (self.0 & (1u8 << sector)) != 0
+    }
+
+    pub fn clear(&mut self, sector: usize) {
+        if sector < 8 {
+            self.0 &= !(1u8 << sector);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotSummary {
+    pub seq: u32,
+    pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigLoadChoice {
+    Primary {
+        sector: usize,
+        seq: u32,
+        len: usize,
+    },
+    Rollback {
+        sector: usize,
+        seq: u32,
+        len: usize,
+    },
+    CompiledDefaults,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotSelection {
+    pub choice: ConfigLoadChoice,
+    pub failed_sectors: FailedSectors,
+}
+
+pub const fn select_active_slot(
+    slot_a: Option<SlotSummary>,
+    slot_b: Option<SlotSummary>,
+    streak: u16,
+) -> SlotSelection {
+    if let (Some(a), Some(b)) = (slot_a, slot_b) {
+        if a.seq == b.seq {
+            return SlotSelection {
+                choice: ConfigLoadChoice::CompiledDefaults,
+                failed_sectors: FailedSectors::BOTH,
+            };
+        }
+    }
+
+    if streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
+        let failed_sectors = match (slot_a, slot_b) {
+            (Some(_), Some(_)) => FailedSectors::BOTH,
+            (Some(_), None) => FailedSectors::SLOT_A,
+            (None, Some(_)) => FailedSectors::SLOT_B,
+            (None, None) => FailedSectors::NONE,
+        };
+        return SlotSelection {
+            choice: ConfigLoadChoice::CompiledDefaults,
+            failed_sectors,
+        };
+    }
+
+    if streak >= BOOT_LOOP_THRESHOLD {
+        return match (slot_a, slot_b) {
+            (Some(a), Some(b)) => {
+                if a.seq > b.seq {
+                    SlotSelection {
+                        choice: ConfigLoadChoice::Rollback {
+                            sector: PersistentConfigStore::SECTOR_B,
+                            seq: b.seq,
+                            len: b.len,
+                        },
+                        failed_sectors: FailedSectors::SLOT_A,
+                    }
+                } else {
+                    SlotSelection {
+                        choice: ConfigLoadChoice::Rollback {
+                            sector: PersistentConfigStore::SECTOR_A,
+                            seq: a.seq,
+                            len: a.len,
+                        },
+                        failed_sectors: FailedSectors::SLOT_B,
+                    }
+                }
+            }
+            (Some(_), None) => SlotSelection {
+                choice: ConfigLoadChoice::CompiledDefaults,
+                failed_sectors: FailedSectors::SLOT_A,
+            },
+            (None, Some(_)) => SlotSelection {
+                choice: ConfigLoadChoice::CompiledDefaults,
+                failed_sectors: FailedSectors::SLOT_B,
+            },
+            (None, None) => SlotSelection {
+                choice: ConfigLoadChoice::CompiledDefaults,
+                failed_sectors: FailedSectors::NONE,
+            },
+        };
+    }
+
+    let choice = match (slot_a, slot_b) {
+        (Some(a), Some(b)) => {
+            if a.seq > b.seq {
+                ConfigLoadChoice::Primary {
+                    sector: PersistentConfigStore::SECTOR_A,
+                    seq: a.seq,
+                    len: a.len,
+                }
+            } else {
+                ConfigLoadChoice::Primary {
+                    sector: PersistentConfigStore::SECTOR_B,
+                    seq: b.seq,
+                    len: b.len,
+                }
+            }
+        }
+        (Some(a), None) => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_A,
+            seq: a.seq,
+            len: a.len,
+        },
+        (None, Some(b)) => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_B,
+            seq: b.seq,
+            len: b.len,
+        },
+        (None, None) => ConfigLoadChoice::CompiledDefaults,
+    };
+    SlotSelection {
+        choice,
+        failed_sectors: FailedSectors::NONE,
+    }
+}
+
+pub const fn plan_slot_commit(
+    slot_a: Option<SlotSummary>,
+    slot_b: Option<SlotSummary>,
+    boot_healthy: bool,
+    committed_this_boot: bool,
+    battery_safe: bool,
+) -> Result<(usize, u32), StorageError> {
+    if !boot_healthy {
+        return Err(StorageError::UnconfirmedBoot);
+    }
+    if committed_this_boot {
+        return Err(StorageError::AlreadyCommittedThisBoot);
+    }
+    if !battery_safe {
+        return Err(StorageError::LowBattery);
+    }
+    let (target_sector, max_seq) = match (slot_a, slot_b) {
+        (Some(a), Some(b)) => {
+            if a.seq == b.seq {
+                return Err(StorageError::InvalidHeader);
+            } else if a.seq > b.seq {
+                (PersistentConfigStore::SECTOR_B, a.seq)
+            } else {
+                (PersistentConfigStore::SECTOR_A, b.seq)
+            }
+        }
+        (Some(a), None) => (PersistentConfigStore::SECTOR_B, a.seq),
+        (None, Some(b)) => (PersistentConfigStore::SECTOR_A, b.seq),
+        (None, None) => (PersistentConfigStore::SECTOR_A, 0),
+    };
+    match max_seq.checked_add(1) {
+        Some(next_seq) => Ok((target_sector, next_seq)),
+        None => Err(StorageError::SequenceExhausted),
+    }
+}
+
+pub struct PersistentConfigStore {
+    slot_a: usize,
+    slot_b: usize,
+    boot_log: BootLog,
+    failed_sectors: FailedSectors,
+    committed_this_boot: bool,
+}
+
+impl PersistentConfigStore {
+    pub const SECTOR_A: usize = 0;
+    pub const SECTOR_B: usize = 1;
+    pub const SECTOR_BOOT_LOG: usize = 2;
+
+    pub fn open<F: NorFlashRegion>(flash: &mut F) -> Result<Self, StorageError> {
+        if flash.sector_count() < STORE_SECTORS {
+            return Err(StorageError::OutOfBounds);
+        }
+        let boot_log = BootLog::open(flash, Self::SECTOR_BOOT_LOG)?;
+        Ok(Self {
+            slot_a: Self::SECTOR_A,
+            slot_b: Self::SECTOR_B,
+            boot_log,
+            failed_sectors: FailedSectors::NONE,
+            committed_this_boot: false,
+        })
+    }
+
+    pub const fn boot_streak(&self) -> u16 {
+        self.boot_log.unhealthy_streak()
+    }
+
+    pub const fn failed_sectors(&self) -> FailedSectors {
+        self.failed_sectors
+    }
+
+    pub const fn is_boot_healthy(&self) -> bool {
+        self.boot_log.is_boot_healthy() && self.failed_sectors.is_empty()
+    }
+
+    pub const fn committed_this_boot(&self) -> bool {
+        self.committed_this_boot
+    }
+
+    pub fn record_boot_start<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<u16, StorageError> {
+        self.boot_log.record_boot_start(flash)
+    }
+
+    pub fn mark_boot_healthy<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError> {
+        for bad_sector in [self.slot_a, self.slot_b] {
+            if self.failed_sectors.contains(bad_sector) {
+                flash.erase_sector(bad_sector)?;
+                self.failed_sectors.clear(bad_sector);
+            }
+        }
+        self.boot_log.mark_boot_healthy(flash)
+    }
+
+    fn probe_slot<F: NorFlashRegion>(&self, flash: &F, sector: usize) -> Option<SlotSummary> {
+        let mut hdr_raw = [0u8; SLOT_HEADER_LEN];
+        if flash.read(sector, 0, &mut hdr_raw).is_err() {
+            return None;
+        }
+        let hdr = SlotHeader::decode(&hdr_raw).ok()?;
+        let len = hdr.payload_len as usize;
+        if len > SECTOR_SIZE - SLOT_HEADER_LEN {
+            return None;
+        }
+        let mut crc: u16 = 0xFFFF;
+        let mut offset = 0usize;
+        let mut chunk = [0u8; 64];
+        while offset < len {
+            let take = (len - offset).min(chunk.len());
+            if flash
+                .read(sector, SLOT_HEADER_LEN + offset, &mut chunk[..take])
+                .is_err()
+            {
+                return None;
+            }
+            crc = crc16_ccitt_false_update(crc, &chunk[..take]);
+            offset += take;
+        }
+        if crc != hdr.crc16 {
+            return None;
+        }
+        Some(SlotSummary { seq: hdr.seq, len })
+    }
+
+    pub fn load_active<F: NorFlashRegion>(
+        &mut self,
+        flash: &F,
+        out: &mut [u8],
+    ) -> ConfigLoadChoice {
+        let a = self.probe_slot(flash, self.slot_a);
+        let b = self.probe_slot(flash, self.slot_b);
+        let selection = select_active_slot(a, b, self.boot_log.unhealthy_streak());
+        self.failed_sectors = selection.failed_sectors;
+
+        match selection.choice {
+            ConfigLoadChoice::Primary { sector, len, .. }
+            | ConfigLoadChoice::Rollback { sector, len, .. } => {
+                if len <= out.len() && flash.read(sector, SLOT_HEADER_LEN, &mut out[..len]).is_ok()
+                {
+                    selection.choice
+                } else {
+                    out.fill(0);
+                    ConfigLoadChoice::CompiledDefaults
+                }
+            }
+            ConfigLoadChoice::CompiledDefaults => {
+                out.fill(0);
+                ConfigLoadChoice::CompiledDefaults
+            }
+        }
+    }
+
+    pub fn commit_config<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        chemistry: BatteryChemistry,
+        battery_mv: u16,
+        payload: &[u8],
+        verify_buf: &mut [u8],
+    ) -> Result<(usize, u32), StorageError> {
+        let a = self.probe_slot(flash, self.slot_a);
+        let b = self.probe_slot(flash, self.slot_b);
+        let (target_sector, next_seq) = plan_slot_commit(
+            a,
+            b,
+            self.is_boot_healthy(),
+            self.committed_this_boot,
+            is_battery_safe_for_flash_write(chemistry, battery_mv),
+        )?;
+        if payload.len() > SECTOR_SIZE - SLOT_HEADER_LEN || payload.len() > verify_buf.len() {
+            return Err(StorageError::PayloadTooLarge);
+        }
+
+        let hdr = SlotHeader {
+            magic: CONFIG_SLOT_MAGIC,
+            seq: next_seq,
+            payload_len: payload.len() as u16,
+            flags: 0,
+            crc16: crc16_ccitt_false(payload),
+            reserved: 0,
+        };
+
+        flash.erase_sector(target_sector)?;
+        flash.program_bytes(target_sector, SLOT_HEADER_LEN, payload)?;
+        flash.program_bytes(target_sector, 0, &hdr.encode())?;
+
+        if self.probe_slot(flash, target_sector)
+            != Some(SlotSummary {
+                seq: next_seq,
+                len: payload.len(),
+            })
+        {
+            return Err(StorageError::VerifyFailed);
+        }
+        if flash
+            .read(
+                target_sector,
+                SLOT_HEADER_LEN,
+                &mut verify_buf[..payload.len()],
+            )
+            .is_err()
+            || &verify_buf[..payload.len()] != payload
+        {
+            return Err(StorageError::VerifyFailed);
+        }
+        self.committed_this_boot = true;
+        Ok((target_sector, next_seq))
+    }
+}

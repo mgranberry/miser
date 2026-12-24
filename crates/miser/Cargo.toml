@@ -1,0 +1,18 @@
+[package]
+name = "miser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] MCU power-hygiene, peripheral dormancy, forced-awake wake-packing, RTC retention, sleep planning, and rollback-safe flash primitives"
+
+[features]
+default = []
+power-model = []
+
+[dependencies]
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }
