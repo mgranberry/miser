@@ -611,4 +611,57 @@ mod tests {
         }
         assert_eq!(sync_ad.into_inner().bytes, async_ad.into_inner().bytes);
     }
+
+    #[test]
+    fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_release_lock() {
+        let lock = SleepLock::new();
+        let mut runner = HypnosRunner::<4>::new(20_000, 1_000);
+        // Hook 1: periodic maintenance hook (e.g. RC cal) due every 15 ms, needs 5 ms headroom.
+        assert!(runner.register(HookSpec {
+            id: 1,
+            priority: 1,
+            phase: WakePhase::PostWake,
+            interval_ms: 15,
+            budget_us: 2_000,
+            min_radio_headroom_us: 5_000,
+            max_overruns: 3,
+        }));
+        // Hook 2: deferred one-shot hook requiring 50 ms headroom (will defer when deadline is near).
+        assert!(runner.register(HookSpec {
+            id: 2,
+            priority: 2,
+            phase: WakePhase::Overlap,
+            interval_ms: 0,
+            budget_us: 2_000,
+            min_radio_headroom_us: 50_000,
+            max_overruns: 3,
+        }));
+        assert!(runner.defer(2));
+
+        // 1. Direct standalone wake with tight 10 ms deadline: hook 1 runs, hook 2 defers.
+        let mut ran = std::vec::Vec::new();
+        let tight_deadline = Instant::now() + Duration::from_millis(10);
+        let rep = block_on(
+            runner.run_standalone_due(&lock, Some(tight_deadline), 0, |id| {
+                ran.push(id);
+                async { true }
+            }),
+        );
+        assert_eq!(rep.executed, 1);
+        assert_eq!(ran, std::vec![1]);
+        assert!(lock.can_deep_sleep());
+
+        // 2. sleep_and_service_until over 40 ms: services hook 1 early without busy-spinning.
+        let mut serviced = std::vec::Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let (exec_cnt, _def_cnt) =
+            block_on(runner.sleep_and_service_until(&lock, deadline, 0, |id| {
+                serviced.push(id);
+                async { true }
+            }));
+        assert!(exec_cnt >= 1, "expected at least one early standalone wake");
+        assert!(serviced.contains(&1));
+        assert!(Instant::now() >= deadline);
+        assert!(lock.can_deep_sleep());
+    }
 }

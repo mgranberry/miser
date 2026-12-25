@@ -9,6 +9,14 @@ use embassy_time::{Duration, Instant, Timer};
 use miser::sleep_lock::SleepLock;
 use miser::wake_hooks::{HookSpec, WakePlan, WakeQueue, WakeScheduler};
 
+/// Outcome summary of one standalone maintenance wake cycle (no mandatory radio/app work).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandaloneWakeReport<const N: usize> {
+    pub plan: WakePlan<N>,
+    pub executed: u8,
+    pub deferred: u8,
+}
+
 /// Outcome summary of one forced-awake execution cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakeCycleReport<const N: usize, Out> {
@@ -183,6 +191,140 @@ impl<const N: usize> HypnosRunner<N> {
             post_wake_executed,
             post_wake_deferred,
         }
+    }
+
+    /// Run all due or queued maintenance hooks in a standalone wake cycle (without mandatory
+    /// radio/app work) under a `SleepLock::acquire_no_light_sleep()` guard.
+    ///
+    /// - Drains `WakeQueue` and plans hooks via `WakeScheduler::plan_opportunistic` against
+    ///   live `headroom_until(now, next_radio_deadline)`.
+    /// - Re-checks live headroom before every hook (both `Overlap` and `PostWake` phases) so
+    ///   maintenance never encroaches on an upcoming radio/app deadline.
+    /// - Records exact `elapsed_us` and completion status back into `WakeScheduler` (preserving
+    ///   overrun suspension) and releases `SleepLock` on return or future drop.
+    pub async fn run_standalone_due<HookFn, HookFut>(
+        &mut self,
+        lock: &SleepLock,
+        next_radio_deadline: Option<Instant>,
+        early_window_ms: u32,
+        mut run_hook: HookFn,
+    ) -> StandaloneWakeReport<N>
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        let _light_guard = lock.acquire_no_light_sleep();
+        let now = Instant::now();
+        let now_ms = now.as_millis();
+        self.scheduler.drain_queue(&mut self.queue);
+        let headroom = Self::headroom_until(now, next_radio_deadline);
+        let plan = self
+            .scheduler
+            .plan_opportunistic(now_ms, 0, headroom, early_window_ms);
+
+        let mut executed: u8 = 0;
+        let mut deferred: u8 = 0;
+        for &id in plan
+            .overlap
+            .as_slice()
+            .iter()
+            .chain(plan.post_wake.as_slice().iter())
+        {
+            let check_now = Instant::now();
+            let req = self.scheduler.required_headroom_us(id);
+            let avail = Self::headroom_until(check_now, next_radio_deadline);
+            let still_safe = match avail {
+                Some(h) if req > 0 => h >= req,
+                _ => true,
+            };
+            if !still_safe {
+                let _ = self.scheduler.record_completion_with_status(
+                    id,
+                    check_now.as_millis(),
+                    0,
+                    false,
+                );
+                deferred = deferred.saturating_add(1);
+                continue;
+            }
+            let completed = run_hook(id).await;
+            let elapsed_us = check_now.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
+            let _ = self.scheduler.record_completion_with_status(
+                id,
+                Instant::now().as_millis(),
+                elapsed_us,
+                completed,
+            );
+            if completed {
+                executed = executed.saturating_add(1);
+            } else {
+                deferred = deferred.saturating_add(1);
+            }
+        }
+
+        StandaloneWakeReport {
+            plan,
+            executed,
+            deferred,
+        }
+    }
+
+    /// Sleep until `deadline`, waking early to service any due maintenance hooks (`RC_CAL_HOOK_ID`,
+    /// idle-OCV battery sampling, deferred flash commits, etc.) via [`Self::run_standalone_due`]
+    /// while strictly preserving headroom for `deadline`.
+    ///
+    /// If a wake makes zero forward progress (e.g. every due hook is headroom-deferred), sleeps
+    /// directly to `deadline` to guarantee zero busy-spinning.
+    /// Returns `(total_executed, total_deferred)` across all standalone wakes before `deadline`.
+    pub async fn sleep_and_service_until<HookFn, HookFut>(
+        &mut self,
+        lock: &SleepLock,
+        deadline: Instant,
+        early_window_ms: u32,
+        mut run_hook: HookFn,
+    ) -> (u16, u16)
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        let mut total_executed: u16 = 0;
+        let mut total_deferred: u16 = 0;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.duration_since(now);
+            let now_ms = now.as_millis();
+            let dl_ms = deadline.as_millis();
+            match self.scheduler.next_runnable_due_ms(now_ms, Some(dl_ms)) {
+                Some(due_ms) if due_ms > now_ms => {
+                    Timer::after(Duration::from_millis(due_ms - now_ms).min(rem)).await;
+                }
+                Some(_) => {}
+                None => {
+                    Timer::after(rem).await;
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let rep = self
+                .run_standalone_due(lock, Some(deadline), early_window_ms, &mut run_hook)
+                .await;
+            total_executed = total_executed.saturating_add(u16::from(rep.executed));
+            total_deferred = total_deferred.saturating_add(u16::from(rep.deferred));
+            if rep.executed == 0 {
+                // Avoid busy-spinning when remaining hooks are headroom-deferred or failed.
+                let now_after = Instant::now();
+                if now_after < deadline {
+                    Timer::after(deadline.duration_since(now_after)).await;
+                }
+                break;
+            }
+        }
+        (total_executed, total_deferred)
     }
 
     /// Sleep until the earliest due hook or `max_sleep`, whichever comes first.

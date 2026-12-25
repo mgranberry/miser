@@ -442,6 +442,52 @@ impl<const N: usize> WakeScheduler<N> {
         earliest
     }
 
+    /// Earliest due timestamp (`ms`) among non-suspended hooks whose required radio headroom
+    /// still fits before `deadline_ms` (if `Some`), preventing a headroom-blocked queued hook
+    /// from masking a runnable periodic hook (such as RC calibration).
+    pub fn next_runnable_due_ms(&self, now_ms: u64, deadline_ms: Option<u64>) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut i = 0;
+        while i < self.len {
+            if let Some(ref s) = self.slots[i] {
+                if !s.stats.suspended {
+                    let due = if s.queued {
+                        Some(now_ms)
+                    } else if s.spec.interval_ms > 0 {
+                        Some(match s.last_run_ms {
+                            None => now_ms,
+                            Some(prev) => prev.saturating_add(s.spec.interval_ms as u64),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(d) = due {
+                        let fits_deadline = match deadline_ms {
+                            Some(dl) => {
+                                if d >= dl {
+                                    false
+                                } else {
+                                    let req_us = self.required_headroom_us(s.spec.id) as u64;
+                                    let avail_us = dl.saturating_sub(d).saturating_mul(1_000);
+                                    req_us == 0 || avail_us >= req_us
+                                }
+                            }
+                            None => true,
+                        };
+                        if fits_deadline {
+                            earliest = Some(match earliest {
+                                Some(cur) if cur <= d => cur,
+                                _ => d,
+                            });
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        earliest
+    }
+
     pub fn plan_wake(
         &mut self,
         now_ms: u64,

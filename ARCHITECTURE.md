@@ -43,7 +43,7 @@ flowchart TB
 | Boundary | Lifecycle Owner | Contract |
 | --- | --- | --- |
 | Host & simulator power hygiene | [`crates/miser`](crates/miser/ARCHITECTURE.md) | Pure state machines (`RtcRetentionSlot`, `WakeScheduler`, `BatterySamplerPolicy`, `SleepPinPlan`, `PersistentConfigStore`) execute identically on host, sim, and MCUs |
-| Async forced-awake execution & NOR storage | [`crates/hypnos`](crates/hypnos/ARCHITECTURE.md) | `HypnosRunner` acquires `SleepGuard(Light)`, runs `Overlap` concurrently with mandatory work, re-checks headroom before `PostWake`, and releases on drop/cancel; `AsyncPersistentConfigStore` delegates slot/streak math to `miser::storage` |
+| Async forced-awake & standalone maintenance execution + NOR storage | [`crates/hypnos`](crates/hypnos/ARCHITECTURE.md) | `HypnosRunner` acquires `SleepGuard(Light)`, runs `Overlap` concurrently with mandatory work (`run_forced_wake`), services standalone periodic/deferred hooks between radio deadlines (`run_standalone_due`, `sleep_and_service_until`), re-checks headroom before each hook, and releases on drop/cancel; `AsyncPersistentConfigStore` delegates slot/streak math to `miser::storage` |
 | Silicon sleep / clock / errata adapters | [`crates/hypnos-nrf`](crates/hypnos-nrf/ARCHITECTURE.md), [`crates/hypnos-esp`](crates/hypnos-esp/ARCHITECTURE.md) | Thin PAC wrappers translating `miser` plans into register sequences (`LFXO`/`TIMG0`, `DPM`/`0x4002_9054`, `pad_hold`, `rtc_fastmem_pd_en`) |
 
 ## Invariants & Verification Evidence
