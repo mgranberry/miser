@@ -149,3 +149,83 @@ impl Drop for SleepGuard<'_> {
         self.lock.release(self.level);
     }
 }
+
+/// Pure, zero-allocation duty-cycle and longest-hold tracker for high-energy
+/// windows (e.g. `SleepLock` holds, radio continuous-RX windows, or TCP
+/// session durations).
+///
+/// Time is injected via `now_ms: u64` so callers on MCUs, host tests, and
+/// simulators share identical saturating accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveWindowTracker {
+    active_since_ms: Option<u64>,
+    completed_total_ms: u64,
+    completed_max_ms: u64,
+    completed_windows: u32,
+}
+
+impl ActiveWindowTracker {
+    pub const fn new() -> Self {
+        Self {
+            active_since_ms: None,
+            completed_total_ms: 0,
+            completed_max_ms: 0,
+            completed_windows: 0,
+        }
+    }
+
+    /// Marks the start of an active window at `now_ms`. Idempotent if a window
+    /// is already open (preserves the original start timestamp).
+    pub fn on_enter(&mut self, now_ms: u64) {
+        if self.active_since_ms.is_none() {
+            self.active_since_ms = Some(now_ms);
+        }
+    }
+
+    /// Closes the current active window at `now_ms`, folding its duration into
+    /// `total_active_ms` and `max_window_ms`. No-op if already idle.
+    pub fn on_exit(&mut self, now_ms: u64) {
+        if let Some(start) = self.active_since_ms.take() {
+            let dur = now_ms.saturating_sub(start);
+            self.completed_total_ms = self.completed_total_ms.saturating_add(dur);
+            if dur > self.completed_max_ms {
+                self.completed_max_ms = dur;
+            }
+            self.completed_windows = self.completed_windows.saturating_add(1);
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active_since_ms.is_some()
+    }
+
+    /// Elapsed milliseconds of the currently open window (`0` when idle).
+    pub const fn current_window_ms(&self, now_ms: u64) -> u64 {
+        match self.active_since_ms {
+            Some(start) => now_ms.saturating_sub(start),
+            None => 0,
+        }
+    }
+
+    /// Cumulative active milliseconds including any currently open window.
+    pub const fn total_active_ms(&self, now_ms: u64) -> u64 {
+        self.completed_total_ms
+            .saturating_add(self.current_window_ms(now_ms))
+    }
+
+    /// Longest single active window in milliseconds, including any currently
+    /// open window.
+    pub const fn max_window_ms(&self, now_ms: u64) -> u64 {
+        let cur = self.current_window_ms(now_ms);
+        if cur > self.completed_max_ms {
+            cur
+        } else {
+            self.completed_max_ms
+        }
+    }
+
+    /// Number of completed (closed) active windows.
+    pub const fn completed_windows(&self) -> u32 {
+        self.completed_windows
+    }
+}

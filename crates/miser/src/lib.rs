@@ -6,8 +6,9 @@
 //! / `meshanthrope-device` / `mesh-sim`).
 //!
 //! Hoards every microamp via compile-time RAII guards and single-owner state machines:
+//! - [`cadence`] — `RadioCadence` (`Idle`/`Active`/`Grace`) & `RadioEnergyController`
 //! - [`dormant`] — `DormantPeripheral`, move-only `ActivePeripheral`, `RailPowerGate`, `IdleLeakFlags`
-//! - [`sleep_lock`] — two-level cooperative `SleepLock` / `SleepGuard` (`Light` vs. `Deep`)
+//! - [`sleep_lock`] — two-level cooperative `SleepLock` / `SleepGuard` (`Light` vs. `Deep`) & `ActiveWindowTracker`
 //! - [`sleep_plan`] — hardware-agnostic `SleepPinPlan`, `IdleSleepTracker`, `AdaptivePollCadence`, `AnalogWakeTrigger`, and power/latch/charger config types
 //! - [`wake_hooks`] — forced-awake `WakeScheduler` (`Overlap` + `PostWake`, aging `< 255`, headroom margin)
 //! - [`retention`] — fence-separated torn-write-safe `RtcRetentionSlot` & `RtcMarginRetention`
@@ -20,6 +21,7 @@
 //! - [`storage`] — streaming CRC-16/CCITT-FALSE, checked TLV cursors, 3-sector NOR A/B store & `BootLog`
 
 pub mod battery;
+pub mod cadence;
 pub mod claim_window;
 pub mod clocks;
 pub mod dormant;

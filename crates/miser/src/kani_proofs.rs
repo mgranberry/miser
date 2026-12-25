@@ -1059,3 +1059,89 @@ fn proof_persistent_config_store_real_torn_commits_and_boot_log_rollover() {
         "boot-log rollover caps carry at 6"
     );
 }
+
+#[kani::proof]
+fn proof_radio_cadence_transitions() {
+    use crate::cadence::{RadioCadence, RadioCadenceConfig, RadioCadenceState};
+
+    let idle: u32 = kani::any();
+    let active: u32 = kani::any();
+    let grace: u32 = kani::any();
+    kani::assume(active > 0 && active < idle);
+    kani::assume(grace > 0 && grace <= 60_000);
+
+    let now_ms: u64 = kani::any();
+    kani::assume(now_ms <= u64::MAX - u64::from(grace));
+
+    let mut cadence = RadioCadence::new(RadioCadenceConfig {
+        idle_poll_ms: idle,
+        active_poll_ms: active,
+        grace_ms: grace,
+    });
+    assert!(cadence.poll_interval_ms(now_ms) == idle);
+    assert!(!cadence.is_high_energy(now_ms));
+    assert!(cadence.grace_deadline_ms().is_none());
+
+    assert!(cadence.on_activity(now_ms, true) == active);
+    assert!(cadence.poll_interval_ms(now_ms.saturating_add(u64::from(grace))) == active);
+    assert!(cadence.is_high_energy(now_ms.saturating_add(u64::from(grace))));
+
+    assert!(cadence.on_refresh_start() == idle);
+    assert!(cadence.state() == RadioCadenceState::Idle);
+    assert!(!cadence.is_high_energy(now_ms));
+    kani::cover!(cadence.state() == RadioCadenceState::Idle);
+
+    assert!(cadence.on_transfer_done(now_ms) == active);
+    assert!(cadence.grace_deadline_ms() == Some(now_ms + u64::from(grace)));
+    let before = now_ms + u64::from(grace) - 1;
+    assert!(cadence.is_high_energy(before));
+    let at_deadline = now_ms + u64::from(grace);
+    assert!(!cadence.is_high_energy(at_deadline));
+    assert!(cadence.state() == RadioCadenceState::Idle);
+    kani::cover!(cadence.grace_deadline_ms().is_none());
+}
+
+#[kani::proof]
+fn proof_active_window_tracker_accounting() {
+    use crate::sleep_lock::ActiveWindowTracker;
+
+    let t0: u64 = kani::any();
+    let d1: u64 = kani::any();
+    let gap: u64 = kani::any();
+    let d2: u64 = kani::any();
+    kani::assume(d1 <= 1_000_000 && gap <= 1_000_000 && d2 <= 1_000_000);
+    kani::assume(t0 <= u64::MAX - d1 - gap - d2);
+
+    let mut tr = ActiveWindowTracker::new();
+    assert!(!tr.is_active() && tr.total_active_ms(t0) == 0 && tr.max_window_ms(t0) == 0);
+
+    // First window: idempotent re-enter preserves start time.
+    tr.on_enter(t0);
+    tr.on_enter(t0 + d1);
+    assert!(tr.is_active());
+    assert!(tr.current_window_ms(t0 + d1) == d1);
+    assert!(tr.total_active_ms(t0 + d1) == d1);
+    assert!(tr.max_window_ms(t0 + d1) == d1);
+
+    tr.on_exit(t0 + d1);
+    // Repeated exit is a no-op.
+    tr.on_exit(t0 + d1 + gap);
+    assert!(!tr.is_active());
+    assert!(tr.completed_windows() == 1);
+    assert!(tr.total_active_ms(t0 + d1 + gap) == d1);
+    assert!(tr.max_window_ms(t0 + d1 + gap) == d1);
+
+    // Second window: live total and max include the open window.
+    let t2 = t0 + d1 + gap;
+    tr.on_enter(t2);
+    assert!(tr.total_active_ms(t2 + d2) == d1 + d2);
+    let expected_max = if d2 > d1 { d2 } else { d1 };
+    assert!(tr.max_window_ms(t2 + d2) == expected_max);
+    tr.on_exit(t2 + d2);
+    assert!(tr.completed_windows() == 2);
+    assert!(tr.total_active_ms(t2 + d2) == d1 + d2);
+    assert!(tr.max_window_ms(t2 + d2) == expected_max);
+
+    kani::cover!(d2 > d1, "second window sets new max");
+    kani::cover!(d1 > d2, "first window remains max");
+}
