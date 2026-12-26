@@ -72,6 +72,124 @@ impl<const N: usize> HypnosRunner<N> {
         Some(delta_us.min(u64::from(u32::MAX)) as u32)
     }
 
+    fn hook_headroom_ok(&self, id: u8, now: Instant, next_radio_deadline: Option<Instant>) -> bool {
+        let req = self.scheduler.required_headroom_us(id);
+        if req == 0 {
+            return true;
+        }
+        Self::headroom_until(now, next_radio_deadline).is_none_or(|avail| avail >= req)
+    }
+
+    fn record_overlap_outcomes(&mut self, results: &[(u8, u32, bool)], finish_ms: u64) -> (u8, u8) {
+        let mut executed: u8 = 0;
+        let mut deferred: u8 = 0;
+        for &(id, elapsed_us, completed) in results {
+            let _ = self
+                .scheduler
+                .record_completion_with_status(id, finish_ms, elapsed_us, completed);
+            if completed {
+                executed = executed.saturating_add(1);
+            } else {
+                deferred = deferred.saturating_add(1);
+            }
+        }
+        (executed, deferred)
+    }
+
+    async fn run_headroom_checked_hook<HookFn, HookFut>(
+        &mut self,
+        id: u8,
+        next_radio_deadline: Option<Instant>,
+        run_hook: &mut HookFn,
+    ) -> bool
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        let check_now = Instant::now();
+        if !self.hook_headroom_ok(id, check_now, next_radio_deadline) {
+            let _ =
+                self.scheduler
+                    .record_completion_with_status(id, check_now.as_millis(), 0, false);
+            return false;
+        }
+        let completed = run_hook(id).await;
+        let elapsed_us = check_now.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
+        let _ = self.scheduler.record_completion_with_status(
+            id,
+            Instant::now().as_millis(),
+            elapsed_us,
+            completed,
+        );
+        completed
+    }
+
+    fn overlap_required_headrooms(&self, ids: &[u8]) -> [u32; N] {
+        let mut reqs = [0u32; N];
+        for (slot, &id) in ids.iter().enumerate().take(N) {
+            reqs[slot] = self.scheduler.required_headroom_us(id);
+        }
+        reqs
+    }
+
+    async fn run_overlap_hooks<HookFn, HookFut>(
+        ids: &[u8],
+        overlap_req: &[u32; N],
+        next_radio_deadline: Option<Instant>,
+        results: &mut [(u8, u32, bool); N],
+        run_hook: &mut HookFn,
+    ) -> usize
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        let mut recorded = 0usize;
+        for (idx, &id) in ids.iter().enumerate() {
+            let start = Instant::now();
+            let req = overlap_req.get(idx).copied().unwrap_or(0);
+            let headroom_short = idx > 0
+                && req > 0
+                && matches!(Self::headroom_until(start, next_radio_deadline), Some(h) if h < req);
+            if headroom_short {
+                results[recorded] = (id, 0, false);
+                recorded += 1;
+                continue;
+            }
+            let completed = run_hook(id).await;
+            let elapsed_us = start.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
+            if recorded < N {
+                results[recorded] = (id, elapsed_us, completed);
+                recorded += 1;
+            }
+        }
+        recorded
+    }
+
+    async fn run_sequential_hooks<HookFn, HookFut>(
+        &mut self,
+        ids: &[u8],
+        next_radio_deadline: Option<Instant>,
+        run_hook: &mut HookFn,
+    ) -> (u8, u8)
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        let mut executed: u8 = 0;
+        let mut deferred: u8 = 0;
+        for &id in ids {
+            if self
+                .run_headroom_checked_hook(id, next_radio_deadline, run_hook)
+                .await
+            {
+                executed = executed.saturating_add(1);
+            } else {
+                deferred = deferred.saturating_add(1);
+            }
+        }
+        (executed, deferred)
+    }
+
     /// Run a forced-awake cycle under a `SleepLock::acquire_no_light_sleep()` guard.
     ///
     /// - Launches planned `Overlap` hooks concurrently with `mandatory` via [`join`],
@@ -94,94 +212,34 @@ impl<const N: usize> HypnosRunner<N> {
     {
         let _light_guard = lock.acquire_no_light_sleep();
         let now = Instant::now();
-        let now_ms = now.as_millis();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
         let plan = self
             .scheduler
-            .plan_opportunistic(now_ms, 0, headroom, early_window_ms);
+            .plan_opportunistic(now.as_millis(), 0, headroom, early_window_ms);
 
-        let mut overlap_req = [0u32; N];
-        for (slot, &id) in plan.overlap.as_slice().iter().enumerate() {
-            if slot < N {
-                overlap_req[slot] = self.scheduler.required_headroom_us(id);
-            }
-        }
-
+        let overlap_req = self.overlap_required_headrooms(plan.overlap.as_slice());
         let mut overlap_results = [(0u8, 0u32, false); N];
-        let overlap_count = plan.overlap.len();
-        let overlap_fut = async {
-            let mut recorded = 0usize;
-            for (idx, &id) in plan.overlap.as_slice().iter().enumerate() {
-                let start = Instant::now();
-                if idx > 0 && idx < N && overlap_req[idx] > 0 {
-                    let avail = Self::headroom_until(start, next_radio_deadline);
-                    if matches!(avail, Some(h) if h < overlap_req[idx]) {
-                        overlap_results[recorded] = (id, 0, false);
-                        recorded += 1;
-                        continue;
-                    }
-                }
-                let completed = run_hook(id).await;
-                let elapsed_us = start.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
-                if recorded < N {
-                    overlap_results[recorded] = (id, elapsed_us, completed);
-                    recorded += 1;
-                }
-            }
-            recorded
-        };
+        let overlap_fut = Self::run_overlap_hooks(
+            plan.overlap.as_slice(),
+            &overlap_req,
+            next_radio_deadline,
+            &mut overlap_results,
+            &mut run_hook,
+        );
 
         let (mandatory_output, overlap_recorded) = join(mandatory, overlap_fut).await;
         let finish_ms = Instant::now().as_millis();
-        let mut overlap_executed: u8 = 0;
-        let mut overlap_deferred: u8 = 0;
-        for &(id, elapsed_us, completed) in &overlap_results[..overlap_recorded.min(overlap_count)]
-        {
-            let _ = self
-                .scheduler
-                .record_completion_with_status(id, finish_ms, elapsed_us, completed);
-            if completed {
-                overlap_executed = overlap_executed.saturating_add(1);
-            } else {
-                overlap_deferred = overlap_deferred.saturating_add(1);
-            }
-        }
-
-        let mut post_wake_executed: u8 = 0;
-        let mut post_wake_deferred: u8 = 0;
-        for &id in plan.post_wake.as_slice() {
-            let check_now = Instant::now();
-            let req = self.scheduler.required_headroom_us(id);
-            let avail = Self::headroom_until(check_now, next_radio_deadline);
-            let still_safe = match avail {
-                Some(h) if req > 0 => h >= req,
-                _ => true,
-            };
-            if !still_safe {
-                let _ = self.scheduler.record_completion_with_status(
-                    id,
-                    check_now.as_millis(),
-                    0,
-                    false,
-                );
-                post_wake_deferred = post_wake_deferred.saturating_add(1);
-                continue;
-            }
-            let completed = run_hook(id).await;
-            let elapsed_us = check_now.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
-            let _ = self.scheduler.record_completion_with_status(
-                id,
-                Instant::now().as_millis(),
-                elapsed_us,
-                completed,
-            );
-            if completed {
-                post_wake_executed = post_wake_executed.saturating_add(1);
-            } else {
-                post_wake_deferred = post_wake_deferred.saturating_add(1);
-            }
-        }
+        let recorded = overlap_recorded.min(plan.overlap.len());
+        let (overlap_executed, overlap_deferred) =
+            self.record_overlap_outcomes(&overlap_results[..recorded], finish_ms);
+        let (post_wake_executed, post_wake_deferred) = self
+            .run_sequential_hooks(
+                plan.post_wake.as_slice(),
+                next_radio_deadline,
+                &mut run_hook,
+            )
+            .await;
 
         WakeCycleReport {
             mandatory_output,
@@ -215,57 +273,27 @@ impl<const N: usize> HypnosRunner<N> {
     {
         let _light_guard = lock.acquire_no_light_sleep();
         let now = Instant::now();
-        let now_ms = now.as_millis();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
         let plan = self
             .scheduler
-            .plan_opportunistic(now_ms, 0, headroom, early_window_ms);
+            .plan_opportunistic(now.as_millis(), 0, headroom, early_window_ms);
 
-        let mut executed: u8 = 0;
-        let mut deferred: u8 = 0;
-        for &id in plan
-            .overlap
-            .as_slice()
-            .iter()
-            .chain(plan.post_wake.as_slice().iter())
-        {
-            let check_now = Instant::now();
-            let req = self.scheduler.required_headroom_us(id);
-            let avail = Self::headroom_until(check_now, next_radio_deadline);
-            let still_safe = match avail {
-                Some(h) if req > 0 => h >= req,
-                _ => true,
-            };
-            if !still_safe {
-                let _ = self.scheduler.record_completion_with_status(
-                    id,
-                    check_now.as_millis(),
-                    0,
-                    false,
-                );
-                deferred = deferred.saturating_add(1);
-                continue;
-            }
-            let completed = run_hook(id).await;
-            let elapsed_us = check_now.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
-            let _ = self.scheduler.record_completion_with_status(
-                id,
-                Instant::now().as_millis(),
-                elapsed_us,
-                completed,
-            );
-            if completed {
-                executed = executed.saturating_add(1);
-            } else {
-                deferred = deferred.saturating_add(1);
-            }
-        }
+        let (ov_exec, ov_def) = self
+            .run_sequential_hooks(plan.overlap.as_slice(), next_radio_deadline, &mut run_hook)
+            .await;
+        let (pw_exec, pw_def) = self
+            .run_sequential_hooks(
+                plan.post_wake.as_slice(),
+                next_radio_deadline,
+                &mut run_hook,
+            )
+            .await;
 
         StandaloneWakeReport {
             plan,
-            executed,
-            deferred,
+            executed: ov_exec.saturating_add(pw_exec),
+            deferred: ov_def.saturating_add(pw_def),
         }
     }
 

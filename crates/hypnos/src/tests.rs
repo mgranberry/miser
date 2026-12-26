@@ -1,0 +1,638 @@
+extern crate std;
+
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use embassy_futures::block_on;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_time::{Duration, Instant};
+use embedded_storage::nor_flash::{
+    ErrorType, NorFlash as SyncNorFlash, NorFlashError, NorFlashErrorKind,
+    ReadNorFlash as SyncReadNorFlash,
+};
+use embedded_storage_async::nor_flash::{
+    NorFlash as AsyncNorFlash, ReadNorFlash as AsyncReadNorFlash,
+};
+use miser::battery::BatteryChemistry;
+use miser::sleep_lock::SleepLock;
+use miser::storage::{
+    ConfigLoadChoice, InMemoryNorFlash, PersistentConfigStore, StorageError, SECTOR_SIZE,
+    SLOT_HEADER_LEN, STORE_SECTORS,
+};
+use miser::wake_hooks::{HookSpec, WakePhase};
+
+use crate::claim::SharedClaimWindow;
+use crate::flash::{AsyncNorFlashAdapter, AsyncPersistentConfigStore, SyncNorFlashAdapter};
+use crate::runner::HypnosRunner;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MockErr;
+impl NorFlashError for MockErr {
+    fn kind(&self) -> NorFlashErrorKind {
+        NorFlashErrorKind::Other
+    }
+}
+
+struct MockFlash<const SECTORS: usize> {
+    bytes: std::vec::Vec<u8>,
+    write_calls: usize,
+    tear_after_ops: Option<usize>,
+}
+
+impl<const SECTORS: usize> MockFlash<SECTORS> {
+    fn new() -> Self {
+        Self {
+            bytes: std::vec![0xFFu8; SECTORS * SECTOR_SIZE],
+            write_calls: 0,
+            tear_after_ops: None,
+        }
+    }
+
+    fn check_tear(&mut self) -> Result<(), MockErr> {
+        match self.tear_after_ops {
+            None => Ok(()),
+            Some(0) => Err(MockErr),
+            Some(n) => {
+                self.tear_after_ops = Some(n - 1);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl<const SECTORS: usize> ErrorType for MockFlash<SECTORS> {
+    type Error = MockErr;
+}
+
+impl<const SECTORS: usize> SyncReadNorFlash for MockFlash<SECTORS> {
+    const READ_SIZE: usize = 1;
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        let start = offset as usize;
+        let end = start.checked_add(bytes.len()).ok_or(MockErr)?;
+        if end > self.bytes.len() {
+            return Err(MockErr);
+        }
+        bytes.copy_from_slice(&self.bytes[start..end]);
+        Ok(())
+    }
+    fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl<const SECTORS: usize> SyncNorFlash for MockFlash<SECTORS> {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        let f = from as usize;
+        let t = to as usize;
+        if f > t
+            || t > self.bytes.len()
+            || !f.is_multiple_of(SECTOR_SIZE)
+            || !t.is_multiple_of(SECTOR_SIZE)
+        {
+            return Err(MockErr);
+        }
+        self.check_tear()?;
+        self.bytes[f..t].fill(0xFF);
+        Ok(())
+    }
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        let start = offset as usize;
+        let end = start.checked_add(bytes.len()).ok_or(MockErr)?;
+        if end > self.bytes.len() || !start.is_multiple_of(4) || !bytes.len().is_multiple_of(4) {
+            return Err(MockErr);
+        }
+        self.check_tear()?;
+        self.write_calls += 1;
+        for (dst, &src) in self.bytes[start..end].iter_mut().zip(bytes) {
+            *dst &= src;
+        }
+        Ok(())
+    }
+}
+
+impl<const SECTORS: usize> AsyncReadNorFlash for MockFlash<SECTORS> {
+    const READ_SIZE: usize = 1;
+    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        SyncReadNorFlash::read(self, offset, bytes)
+    }
+    fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl<const SECTORS: usize> AsyncNorFlash for MockFlash<SECTORS> {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
+    async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        SyncNorFlash::erase(self, from, to)
+    }
+    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        SyncNorFlash::write(self, offset, bytes)
+    }
+}
+
+#[test]
+fn shared_claim_window_fences_stale_tokens_across_cancel() {
+    let win: SharedClaimWindow<NoopRawMutex> = SharedClaimWindow::new();
+    assert!(!win.is_active());
+    let t1 = win.begin().unwrap();
+    assert!(win.is_active() && win.is_current(&t1));
+    assert!(win.begin().is_none());
+    assert_eq!(win.active_token(), Some(t1.raw()));
+    win.cancel();
+    let t2 = win.begin().unwrap();
+    assert!(!win.complete(t1));
+    assert!(win.is_active());
+    assert!(win.complete(t2));
+    assert!(!win.is_active());
+    win.reset();
+    assert_eq!(win.active_token(), None);
+}
+
+#[test]
+fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
+    let mut runner = HypnosRunner::<4>::new(2_000, 1_000);
+    assert!(runner.register(HookSpec {
+        id: 0,
+        priority: 200,
+        phase: WakePhase::Overlap,
+        interval_ms: 100,
+        budget_us: 400,
+        min_radio_headroom_us: 1_000,
+        max_overruns: 2,
+    }));
+    assert!(runner.register(HookSpec {
+        id: 1,
+        priority: 150,
+        phase: WakePhase::PostWake,
+        interval_ms: 100,
+        budget_us: 500,
+        min_radio_headroom_us: 1_000,
+        max_overruns: 2,
+    }));
+    assert!(runner.register(HookSpec {
+        id: 2,
+        priority: 100,
+        phase: WakePhase::PostWake,
+        interval_ms: 100,
+        budget_us: 500,
+        min_radio_headroom_us: 1_000,
+        max_overruns: 2,
+    }));
+
+    let lock = SleepLock::new();
+    let mut ran = std::vec::Vec::new();
+    let report = block_on(runner.run_forced_wake(
+        &lock,
+        Some(Instant::now() + Duration::from_secs(10)),
+        0,
+        async { 42u32 },
+        |id| {
+            ran.push(id);
+            async move { id != 0 }
+        },
+    ));
+    assert_eq!(report.mandatory_output, 42);
+    assert_eq!(report.overlap_executed, 0);
+    assert_eq!(report.overlap_deferred, 1);
+    assert_eq!(report.post_wake_executed, 2);
+    assert_eq!(report.post_wake_deferred, 0);
+    assert_eq!(ran, std::vec![0, 1, 2]);
+    assert!(lock.can_deep_sleep() && lock.can_light_sleep());
+
+    // Tight deadline defers non-exempt post-wake hooks cleanly while keeping lock released.
+    runner.defer(1);
+    let report2 = block_on(runner.run_forced_wake(
+        &lock,
+        Some(Instant::now() + Duration::from_micros(500)),
+        0,
+        async { 7u32 },
+        |_| async { true },
+    ));
+    assert_eq!(report2.mandatory_output, 7);
+    assert_eq!(report2.post_wake_executed, 0);
+    assert!(lock.can_deep_sleep());
+
+    // Dropping an in-flight forced wake future still releases SleepLock.
+    let mut fut = std::boxed::Box::pin(runner.run_forced_wake(
+        &lock,
+        None,
+        0,
+        core::future::pending::<()>(),
+        |_| async { true },
+    ));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+    assert!(!lock.can_light_sleep());
+    drop(fut);
+    assert!(lock.can_light_sleep() && lock.can_deep_sleep());
+
+    assert!(block_on(HypnosRunner::<4>::wait_for_deep_sleep_window(
+        &lock,
+        Duration::from_millis(5),
+    )));
+}
+
+#[test]
+fn sync_and_async_nor_flash_adapters_preserve_neighbors_and_rollback() {
+    // Sync adapter: unaligned 100-byte write batches the aligned middle in <= 3 write() calls.
+    let mut adapter = SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    assert_eq!(
+        miser::storage::NorFlashRegion::sector_count(&adapter),
+        STORE_SECTORS
+    );
+    let payload_100 = [0x5Au8; 100];
+    assert!(
+        miser::storage::NorFlashRegion::program_bytes(&mut adapter, 0, 1, &payload_100).is_ok()
+    );
+    let mut readback = [0u8; 104];
+    miser::storage::NorFlashRegion::read(&adapter, 0, 0, &mut readback).unwrap();
+    assert_eq!(readback[0], 0xFF);
+    assert_eq!(&readback[1..101], &payload_100);
+    assert_eq!(&readback[101..104], &[0xFF, 0xFF, 0xFF]);
+    let raw_flash = adapter.into_inner();
+    assert_eq!(raw_flash.write_calls, 3);
+
+    // Unaligned base offset fails closed.
+    assert_eq!(
+        SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 128).err(),
+        Some(StorageError::Unaligned)
+    );
+    // Too-small region fails closed.
+    assert_eq!(
+        SyncNorFlashAdapter::new(MockFlash::<2>::new(), 0).err(),
+        Some(StorageError::OutOfBounds)
+    );
+
+    // Async store roundtrip + rollback on boot streak >= 3.
+    block_on(async {
+        let mut flash = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+        let mut store = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        store.record_boot_start(&mut flash).await.unwrap();
+        let mut buf = [0xAAu8; 64];
+        assert_eq!(
+            store.load_active(&mut flash, &mut buf).await,
+            ConfigLoadChoice::CompiledDefaults
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+
+        store.mark_boot_healthy(&mut flash).await.unwrap();
+        let v1 = [0x11u8; 24];
+        let mut verify = [0u8; 24 + SLOT_HEADER_LEN];
+        assert_eq!(
+            store
+                .commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, &v1, &mut verify)
+                .await
+                .unwrap(),
+            (0, 1)
+        );
+        // Second commit in same boot fails closed.
+        assert_eq!(
+            store
+                .commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, &v1, &mut verify)
+                .await,
+            Err(StorageError::AlreadyCommittedThisBoot)
+        );
+
+        // Second healthy boot commits v2 to slot B (seq=2).
+        let mut store2 = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        store2.record_boot_start(&mut flash).await.unwrap();
+        assert!(matches!(
+            store2.load_active(&mut flash, &mut buf).await,
+            ConfigLoadChoice::Primary {
+                sector: 0,
+                seq: 1,
+                len: 24
+            }
+        ));
+        store2.mark_boot_healthy(&mut flash).await.unwrap();
+        let v2 = [0x22u8; 16];
+        let mut verify2 = [0u8; 16 + SLOT_HEADER_LEN];
+        assert_eq!(
+            store2
+                .commit_config(
+                    &mut flash,
+                    BatteryChemistry::LiIon,
+                    3_900,
+                    &v2,
+                    &mut verify2
+                )
+                .await
+                .unwrap(),
+            (1, 2)
+        );
+
+        // Three unconfirmed boots trigger rollback to slot A (seq=1).
+        for _ in 0..3 {
+            let mut boot = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+            boot.record_boot_start(&mut flash).await.unwrap();
+        }
+        let mut store_rb = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        assert!(matches!(
+            store_rb.load_active(&mut flash, &mut buf).await,
+            ConfigLoadChoice::Rollback {
+                sector: 0,
+                seq: 1,
+                len: 24
+            }
+        ));
+        assert_eq!(&buf[..24], &v1);
+    });
+
+    // Confirm sync PersistentConfigStore works end-to-end directly over SyncNorFlashAdapter!
+    let mut sync_flash = SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut sync_store = PersistentConfigStore::open(&mut sync_flash).unwrap();
+    sync_store.record_boot_start(&mut sync_flash).unwrap();
+    sync_store.mark_boot_healthy(&mut sync_flash).unwrap();
+    let mut sync_verify = [0u8; 32];
+    assert_eq!(
+        sync_store
+            .commit_config(
+                &mut sync_flash,
+                BatteryChemistry::LiIon,
+                3_900,
+                &[0x33u8; 12],
+                &mut sync_verify,
+            )
+            .unwrap(),
+        (0, 1)
+    );
+    let _ = InMemoryNorFlash::<STORE_SECTORS>::new();
+}
+
+#[test]
+fn sync_and_async_config_stores_stay_in_lockstep_across_every_torn_cut_and_crash_loop() {
+    let v1 = [0x42u8; 37];
+    let v2_unaligned = [0x99u8; 75];
+
+    // 1. Lockstep torn-write sweep across EVERY flash op cut (both empty [] crc==0xFFFF and 75B unaligned).
+    for candidate_v2 in [&[][..], &v2_unaligned[..]] {
+        for cut in 0..8usize {
+            let mut sync_raw = MockFlash::<STORE_SECTORS>::new();
+            let mut async_raw = MockFlash::<STORE_SECTORS>::new();
+
+            // Healthy Boot 1 commits v1 to Sector A.
+            let mut sync_ad = SyncNorFlashAdapter::new(sync_raw, 0).unwrap();
+            let mut sync_st = PersistentConfigStore::open(&mut sync_ad).unwrap();
+            sync_st.record_boot_start(&mut sync_ad).unwrap();
+            sync_st.mark_boot_healthy(&mut sync_ad).unwrap();
+            let mut verify_s = [0u8; 128];
+            assert_eq!(
+                sync_st
+                    .commit_config(
+                        &mut sync_ad,
+                        BatteryChemistry::LiIon,
+                        3_900,
+                        &v1,
+                        &mut verify_s
+                    )
+                    .unwrap(),
+                (0, 1)
+            );
+            sync_raw = sync_ad.into_inner();
+
+            async_raw = block_on(async {
+                let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
+                let mut async_st = AsyncPersistentConfigStore::open(&mut async_ad)
+                    .await
+                    .unwrap();
+                async_st.record_boot_start(&mut async_ad).await.unwrap();
+                async_st.mark_boot_healthy(&mut async_ad).await.unwrap();
+                let mut verify_a = [0u8; 128];
+                assert_eq!(
+                    async_st
+                        .commit_config(
+                            &mut async_ad,
+                            BatteryChemistry::LiIon,
+                            3_900,
+                            &v1,
+                            &mut verify_a
+                        )
+                        .await
+                        .unwrap(),
+                    (0, 1)
+                );
+                async_ad.into_inner()
+            });
+            assert_eq!(sync_raw.bytes, async_raw.bytes);
+
+            // Healthy Boot 2 attempts commit_config(candidate_v2) with power tear after `cut` flash ops.
+            let mut sync_ad = SyncNorFlashAdapter::new(sync_raw, 0).unwrap();
+            let mut sync_st2 = PersistentConfigStore::open(&mut sync_ad).unwrap();
+            sync_st2.record_boot_start(&mut sync_ad).unwrap();
+            sync_st2.mark_boot_healthy(&mut sync_ad).unwrap();
+            sync_raw = sync_ad.into_inner();
+            sync_raw.tear_after_ops = Some(cut);
+            let mut sync_ad = SyncNorFlashAdapter::new(sync_raw, 0).unwrap();
+            let sync_res = sync_st2.commit_config(
+                &mut sync_ad,
+                BatteryChemistry::LiIon,
+                3_900,
+                candidate_v2,
+                &mut verify_s,
+            );
+            sync_raw = sync_ad.into_inner();
+            sync_raw.tear_after_ops = None;
+
+            let (async_res, async_raw) = block_on(async {
+                let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
+                let mut async_st2 = AsyncPersistentConfigStore::open(&mut async_ad)
+                    .await
+                    .unwrap();
+                async_st2.record_boot_start(&mut async_ad).await.unwrap();
+                async_st2.mark_boot_healthy(&mut async_ad).await.unwrap();
+                let mut raw = async_ad.into_inner();
+                raw.tear_after_ops = Some(cut);
+                let mut async_ad = AsyncNorFlashAdapter::new(raw, 0).unwrap();
+                let mut verify_a = [0u8; 128];
+                let res = async_st2
+                    .commit_config(
+                        &mut async_ad,
+                        BatteryChemistry::LiIon,
+                        3_900,
+                        candidate_v2,
+                        &mut verify_a,
+                    )
+                    .await;
+                let mut raw = async_ad.into_inner();
+                raw.tear_after_ops = None;
+                (res, raw)
+            });
+
+            assert_eq!(sync_res, async_res);
+            assert_eq!(sync_raw.bytes, async_raw.bytes);
+
+            // Boot 3 recovery load MUST match bit-for-bit and always load either intact v1 or intact v2!
+            let mut sync_ad = SyncNorFlashAdapter::new(sync_raw, 0).unwrap();
+            let mut sync_rec = PersistentConfigStore::open(&mut sync_ad).unwrap();
+            let mut out_s = [0u8; 128];
+            let choice_s = sync_rec.load_active(&sync_ad, &mut out_s);
+
+            let (choice_a, out_a) = block_on(async {
+                let mut async_ad = AsyncNorFlashAdapter::new(async_raw, 0).unwrap();
+                let mut async_rec = AsyncPersistentConfigStore::open(&mut async_ad)
+                    .await
+                    .unwrap();
+                let mut out = [0u8; 128];
+                let choice = async_rec.load_active(&mut async_ad, &mut out).await;
+                assert_eq!(sync_rec.boot_streak(), async_rec.boot_streak());
+                assert_eq!(sync_rec.failed_sectors(), async_rec.failed_sectors());
+                (choice, out)
+            });
+
+            assert_eq!(choice_s, choice_a);
+            assert_eq!(out_s, out_a);
+            if sync_res.is_err() {
+                assert_eq!(
+                    choice_s,
+                    ConfigLoadChoice::Primary {
+                        sector: 0,
+                        seq: 1,
+                        len: v1.len(),
+                    }
+                );
+                assert_eq!(&out_s[..v1.len()], &v1);
+            } else {
+                assert_eq!(
+                    choice_s,
+                    ConfigLoadChoice::Primary {
+                        sector: 1,
+                        seq: 2,
+                        len: candidate_v2.len(),
+                    }
+                );
+                assert_eq!(&out_s[..candidate_v2.len()], candidate_v2);
+            }
+        }
+    }
+
+    // 2. Lockstep 7-boot crash-loop progression (Primary -> Rollback at 3 -> Defaults + reclaim at 6).
+    let mut sync_ad = SyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut async_ad = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+
+    // Populate Slot A (seq 1) and Slot B (seq 2) in both stores.
+    for (payload, expected_slot, expected_seq) in
+        [(&v1[..], 0usize, 1u32), (&v2_unaligned[..], 1usize, 2u32)]
+    {
+        let mut st_s = PersistentConfigStore::open(&mut sync_ad).unwrap();
+        st_s.record_boot_start(&mut sync_ad).unwrap();
+        st_s.mark_boot_healthy(&mut sync_ad).unwrap();
+        let mut ver_s = [0u8; 128];
+        assert_eq!(
+            st_s.commit_config(
+                &mut sync_ad,
+                BatteryChemistry::LiIon,
+                3_900,
+                payload,
+                &mut ver_s
+            )
+            .unwrap(),
+            (expected_slot, expected_seq)
+        );
+        block_on(async {
+            let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad)
+                .await
+                .unwrap();
+            st_a.record_boot_start(&mut async_ad).await.unwrap();
+            st_a.mark_boot_healthy(&mut async_ad).await.unwrap();
+            let mut ver_a = [0u8; 128];
+            assert_eq!(
+                st_a.commit_config(
+                    &mut async_ad,
+                    BatteryChemistry::LiIon,
+                    3_900,
+                    payload,
+                    &mut ver_a
+                )
+                .await
+                .unwrap(),
+                (expected_slot, expected_seq)
+            );
+        });
+    }
+
+    for crash_boot in 1..=6u16 {
+        let mut st_s = PersistentConfigStore::open(&mut sync_ad).unwrap();
+        assert_eq!(st_s.record_boot_start(&mut sync_ad).unwrap(), crash_boot);
+        let mut out_s = [0u8; 128];
+        let choice_s = st_s.load_active(&sync_ad, &mut out_s);
+
+        block_on(async {
+            let mut st_a = AsyncPersistentConfigStore::open(&mut async_ad)
+                .await
+                .unwrap();
+            assert_eq!(
+                st_a.record_boot_start(&mut async_ad).await.unwrap(),
+                crash_boot
+            );
+            let mut out_a = [0u8; 128];
+            let choice_a = st_a.load_active(&mut async_ad, &mut out_a).await;
+            assert_eq!(choice_s, choice_a);
+            assert_eq!(out_s, out_a);
+            assert_eq!(st_s.failed_sectors(), st_a.failed_sectors());
+
+            if crash_boot == 6 {
+                assert_eq!(choice_s, ConfigLoadChoice::CompiledDefaults);
+                // Recovering on boot 6 erases BOTH poisoned sectors identically.
+                st_s.mark_boot_healthy(&mut sync_ad).unwrap();
+                st_a.mark_boot_healthy(&mut async_ad).await.unwrap();
+            }
+        });
+    }
+    assert_eq!(sync_ad.into_inner().bytes, async_ad.into_inner().bytes);
+}
+
+#[test]
+fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_release_lock() {
+    let lock = SleepLock::new();
+    let mut runner = HypnosRunner::<4>::new(20_000, 1_000);
+    // Hook 1: periodic maintenance hook (e.g. RC cal) due every 15 ms, needs 5 ms headroom.
+    assert!(runner.register(HookSpec {
+        id: 1,
+        priority: 1,
+        phase: WakePhase::PostWake,
+        interval_ms: 15,
+        budget_us: 2_000,
+        min_radio_headroom_us: 5_000,
+        max_overruns: 3,
+    }));
+    // Hook 2: deferred one-shot hook requiring 50 ms headroom (will defer when deadline is near).
+    assert!(runner.register(HookSpec {
+        id: 2,
+        priority: 2,
+        phase: WakePhase::Overlap,
+        interval_ms: 0,
+        budget_us: 2_000,
+        min_radio_headroom_us: 50_000,
+        max_overruns: 3,
+    }));
+    assert!(runner.defer(2));
+
+    // 1. Direct standalone wake with tight 10 ms deadline: hook 1 runs, hook 2 defers.
+    let mut ran = std::vec::Vec::new();
+    let tight_deadline = Instant::now() + Duration::from_millis(10);
+    let rep = block_on(
+        runner.run_standalone_due(&lock, Some(tight_deadline), 0, |id| {
+            ran.push(id);
+            async { true }
+        }),
+    );
+    assert_eq!(rep.executed, 1);
+    assert_eq!(ran, std::vec![1]);
+    assert!(lock.can_deep_sleep());
+
+    // 2. sleep_and_service_until over 40 ms: services hook 1 early without busy-spinning.
+    let mut serviced = std::vec::Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let (exec_cnt, _def_cnt) = block_on(runner.sleep_and_service_until(&lock, deadline, 0, |id| {
+        serviced.push(id);
+        async { true }
+    }));
+    assert!(exec_cnt >= 1, "expected at least one early standalone wake");
+    assert!(serviced.contains(&1));
+    assert!(Instant::now() >= deadline);
+    assert!(lock.can_deep_sleep());
+}

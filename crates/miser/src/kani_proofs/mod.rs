@@ -1,0 +1,7 @@
+//! Bounded CBMC (`cargo kani`) formal verification suite for `miser`.
+
+mod clocks;
+mod retention;
+mod sleep;
+mod storage;
+mod wake_hooks;

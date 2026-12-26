@@ -413,29 +413,48 @@ impl<const N: usize> WakeScheduler<N> {
         }
     }
 
+    fn slot_due_ms(slot: &Slot, now_ms: u64) -> Option<u64> {
+        if slot.stats.suspended {
+            return None;
+        }
+        if slot.queued {
+            return Some(now_ms);
+        }
+        if slot.spec.interval_ms == 0 {
+            return None;
+        }
+        Some(match slot.last_run_ms {
+            None => now_ms,
+            Some(prev) => prev.saturating_add(slot.spec.interval_ms as u64),
+        })
+    }
+
+    fn slot_fits_deadline(&self, slot: &Slot, due_ms: u64, deadline_ms: Option<u64>) -> bool {
+        let Some(dl) = deadline_ms else {
+            return true;
+        };
+        if due_ms >= dl {
+            return false;
+        }
+        let req_us = required_headroom_for_budget(
+            slot.spec.min_radio_headroom_us,
+            slot.spec.budget_us,
+            self.radio_headroom_margin_us,
+        ) as u64;
+        let avail_us = dl.saturating_sub(due_ms).saturating_mul(1_000);
+        req_us == 0 || avail_us >= req_us
+    }
+
     pub fn next_due_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
         let mut i = 0;
         while i < self.len {
-            if let Some(ref s) = self.slots[i] {
-                if !s.stats.suspended {
-                    let due = if s.queued {
-                        Some(now_ms)
-                    } else if s.spec.interval_ms > 0 {
-                        Some(match s.last_run_ms {
-                            None => now_ms,
-                            Some(prev) => prev.saturating_add(s.spec.interval_ms as u64),
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(d) = due {
-                        earliest = Some(match earliest {
-                            Some(cur) if cur <= d => cur,
-                            _ => d,
-                        });
-                    }
-                }
+            let Some(ref slot) = self.slots[i] else {
+                i += 1;
+                continue;
+            };
+            if let Some(due_ms) = Self::slot_due_ms(slot, now_ms) {
+                earliest = Some(earliest.map_or(due_ms, |cur| cur.min(due_ms)));
             }
             i += 1;
         }
@@ -449,39 +468,16 @@ impl<const N: usize> WakeScheduler<N> {
         let mut earliest: Option<u64> = None;
         let mut i = 0;
         while i < self.len {
-            if let Some(ref s) = self.slots[i] {
-                if !s.stats.suspended {
-                    let due = if s.queued {
-                        Some(now_ms)
-                    } else if s.spec.interval_ms > 0 {
-                        Some(match s.last_run_ms {
-                            None => now_ms,
-                            Some(prev) => prev.saturating_add(s.spec.interval_ms as u64),
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(d) = due {
-                        let fits_deadline = match deadline_ms {
-                            Some(dl) => {
-                                if d >= dl {
-                                    false
-                                } else {
-                                    let req_us = self.required_headroom_us(s.spec.id) as u64;
-                                    let avail_us = dl.saturating_sub(d).saturating_mul(1_000);
-                                    req_us == 0 || avail_us >= req_us
-                                }
-                            }
-                            None => true,
-                        };
-                        if fits_deadline {
-                            earliest = Some(match earliest {
-                                Some(cur) if cur <= d => cur,
-                                _ => d,
-                            });
-                        }
-                    }
-                }
+            let Some(ref slot) = self.slots[i] else {
+                i += 1;
+                continue;
+            };
+            let Some(due_ms) = Self::slot_due_ms(slot, now_ms) else {
+                i += 1;
+                continue;
+            };
+            if self.slot_fits_deadline(slot, due_ms, deadline_ms) {
+                earliest = Some(earliest.map_or(due_ms, |cur| cur.min(due_ms)));
             }
             i += 1;
         }
@@ -495,6 +491,98 @@ impl<const N: usize> WakeScheduler<N> {
         radio_headroom_us: Option<u32>,
     ) -> WakePlan<N> {
         self.plan_opportunistic(now_ms, queued_mask, radio_headroom_us, 0)
+    }
+
+    fn plan_overlap_slot(
+        &mut self,
+        idx: usize,
+        mut slot: Slot,
+        strictly_due: bool,
+        radio_headroom_us: Option<u32>,
+        plan: &mut WakePlan<N>,
+    ) {
+        if has_headroom(slot.spec, self.radio_headroom_margin_us, radio_headroom_us) {
+            let _ = plan.overlap.push(slot.spec.id);
+            return;
+        }
+        if !strictly_due {
+            return;
+        }
+        slot.stats.skipped_headroom = slot.stats.skipped_headroom.saturating_add(1);
+        slot.age = slot.age.saturating_add(1);
+        self.slots[idx] = Some(slot);
+        self.bubble_up(idx);
+        plan.skipped_headroom = plan.skipped_headroom.saturating_add(1);
+    }
+
+    fn plan_post_wake_slot(
+        &mut self,
+        idx: usize,
+        mut slot: Slot,
+        strictly_due: bool,
+        radio_headroom_us: Option<u32>,
+        safe_headroom_us: Option<u32>,
+        plan: &mut WakePlan<N>,
+    ) {
+        let exempt = slot.spec.min_radio_headroom_us == 0;
+        let next_post_us = plan
+            .planned_post_wake_us
+            .saturating_add(slot.spec.budget_us);
+        let headroom_ok = exempt
+            || (has_headroom(slot.spec, self.radio_headroom_margin_us, radio_headroom_us)
+                && safe_headroom_us.is_none_or(|safe_us| next_post_us <= safe_us));
+        let budget_ok = self.per_wake_budget_us == 0 || next_post_us <= self.per_wake_budget_us;
+
+        if headroom_ok && budget_ok {
+            let _ = plan.post_wake.push(slot.spec.id);
+            plan.planned_post_wake_us = next_post_us;
+            return;
+        }
+        if !strictly_due {
+            return;
+        }
+        if !headroom_ok {
+            slot.stats.skipped_headroom = slot.stats.skipped_headroom.saturating_add(1);
+            plan.skipped_headroom = plan.skipped_headroom.saturating_add(1);
+        } else {
+            slot.stats.skipped_budget = slot.stats.skipped_budget.saturating_add(1);
+            plan.skipped_budget = plan.skipped_budget.saturating_add(1);
+        }
+        slot.age = slot.age.saturating_add(1);
+        self.slots[idx] = Some(slot);
+        self.bubble_up(idx);
+    }
+
+    fn plan_due_slot(
+        &mut self,
+        idx: usize,
+        slot: Slot,
+        strictly_due: bool,
+        radio_headroom_us: Option<u32>,
+        safe_headroom_us: Option<u32>,
+        plan: &mut WakePlan<N>,
+    ) {
+        if slot.stats.suspended {
+            if strictly_due {
+                plan.skipped_suspended = plan.skipped_suspended.saturating_add(1);
+            }
+            return;
+        }
+        match slot.spec.phase {
+            WakePhase::Overlap => {
+                self.plan_overlap_slot(idx, slot, strictly_due, radio_headroom_us, plan);
+            }
+            WakePhase::PostWake => {
+                self.plan_post_wake_slot(
+                    idx,
+                    slot,
+                    strictly_due,
+                    radio_headroom_us,
+                    safe_headroom_us,
+                    plan,
+                );
+            }
+        }
     }
 
     pub fn plan_opportunistic(
@@ -518,76 +606,23 @@ impl<const N: usize> WakeScheduler<N> {
 
         let safe_headroom_us =
             radio_headroom_us.map(|h| h.saturating_sub(self.radio_headroom_margin_us));
-        let margin_us = self.radio_headroom_margin_us;
-        let wake_budget_us = self.per_wake_budget_us;
 
         let mut idx = 0;
         while idx < self.len {
-            let Some(mut slot) = self.slots[idx] else {
+            let Some(slot) = self.slots[idx] else {
                 idx += 1;
                 continue;
             };
-            if !slot.is_due_raw(now_ms, queued_mask, early_window_ms) {
-                idx += 1;
-                continue;
-            }
-            let strictly_due = slot.is_due_raw(now_ms, queued_mask, 0);
-            if slot.stats.suspended {
-                if strictly_due {
-                    plan.skipped_suspended = plan.skipped_suspended.saturating_add(1);
-                }
-                idx += 1;
-                continue;
-            }
-
-            match slot.spec.phase {
-                WakePhase::Overlap => {
-                    if !has_headroom(slot.spec, margin_us, radio_headroom_us) {
-                        if strictly_due {
-                            slot.stats.skipped_headroom =
-                                slot.stats.skipped_headroom.saturating_add(1);
-                            slot.age = slot.age.saturating_add(1);
-                            self.slots[idx] = Some(slot);
-                            self.bubble_up(idx);
-                            plan.skipped_headroom = plan.skipped_headroom.saturating_add(1);
-                        }
-                    } else {
-                        let _ = plan.overlap.push(slot.spec.id);
-                    }
-                }
-                WakePhase::PostWake => {
-                    let exempt = slot.spec.min_radio_headroom_us == 0;
-                    let next_post_us = plan
-                        .planned_post_wake_us
-                        .saturating_add(slot.spec.budget_us);
-                    let headroom_ok = exempt
-                        || (has_headroom(slot.spec, margin_us, radio_headroom_us)
-                            && match safe_headroom_us {
-                                Some(safe_us) => next_post_us <= safe_us,
-                                None => true,
-                            });
-                    let budget_ok = wake_budget_us == 0 || next_post_us <= wake_budget_us;
-
-                    if !(headroom_ok && budget_ok) {
-                        if strictly_due {
-                            if !headroom_ok {
-                                slot.stats.skipped_headroom =
-                                    slot.stats.skipped_headroom.saturating_add(1);
-                                plan.skipped_headroom = plan.skipped_headroom.saturating_add(1);
-                            } else {
-                                slot.stats.skipped_budget =
-                                    slot.stats.skipped_budget.saturating_add(1);
-                                plan.skipped_budget = plan.skipped_budget.saturating_add(1);
-                            }
-                            slot.age = slot.age.saturating_add(1);
-                            self.slots[idx] = Some(slot);
-                            self.bubble_up(idx);
-                        }
-                    } else {
-                        let _ = plan.post_wake.push(slot.spec.id);
-                        plan.planned_post_wake_us = next_post_us;
-                    }
-                }
+            if slot.is_due_raw(now_ms, queued_mask, early_window_ms) {
+                let strictly_due = slot.is_due_raw(now_ms, queued_mask, 0);
+                self.plan_due_slot(
+                    idx,
+                    slot,
+                    strictly_due,
+                    radio_headroom_us,
+                    safe_headroom_us,
+                    &mut plan,
+                );
             }
             idx += 1;
         }

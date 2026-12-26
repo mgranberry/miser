@@ -390,6 +390,78 @@ pub struct SlotSelection {
     pub failed_sectors: FailedSectors,
 }
 
+const fn present_failed_sectors(
+    slot_a: Option<SlotSummary>,
+    slot_b: Option<SlotSummary>,
+) -> FailedSectors {
+    match (slot_a, slot_b) {
+        (Some(_), Some(_)) => FailedSectors::BOTH,
+        (Some(_), None) => FailedSectors::SLOT_A,
+        (None, Some(_)) => FailedSectors::SLOT_B,
+        (None, None) => FailedSectors::NONE,
+    }
+}
+
+const fn select_rollback_slot(
+    slot_a: Option<SlotSummary>,
+    slot_b: Option<SlotSummary>,
+) -> SlotSelection {
+    let (Some(a), Some(b)) = (slot_a, slot_b) else {
+        return SlotSelection {
+            choice: ConfigLoadChoice::CompiledDefaults,
+            failed_sectors: present_failed_sectors(slot_a, slot_b),
+        };
+    };
+    if a.seq > b.seq {
+        SlotSelection {
+            choice: ConfigLoadChoice::Rollback {
+                sector: PersistentConfigStore::SECTOR_B,
+                seq: b.seq,
+                len: b.len,
+            },
+            failed_sectors: FailedSectors::SLOT_A,
+        }
+    } else {
+        SlotSelection {
+            choice: ConfigLoadChoice::Rollback {
+                sector: PersistentConfigStore::SECTOR_A,
+                seq: a.seq,
+                len: a.len,
+            },
+            failed_sectors: FailedSectors::SLOT_B,
+        }
+    }
+}
+
+const fn select_primary_choice(
+    slot_a: Option<SlotSummary>,
+    slot_b: Option<SlotSummary>,
+) -> ConfigLoadChoice {
+    match (slot_a, slot_b) {
+        (Some(a), Some(b)) if a.seq > b.seq => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_A,
+            seq: a.seq,
+            len: a.len,
+        },
+        (Some(_), Some(b)) => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_B,
+            seq: b.seq,
+            len: b.len,
+        },
+        (Some(a), None) => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_A,
+            seq: a.seq,
+            len: a.len,
+        },
+        (None, Some(b)) => ConfigLoadChoice::Primary {
+            sector: PersistentConfigStore::SECTOR_B,
+            seq: b.seq,
+            len: b.len,
+        },
+        (None, None) => ConfigLoadChoice::CompiledDefaults,
+    }
+}
+
 pub const fn select_active_slot(
     slot_a: Option<SlotSummary>,
     slot_b: Option<SlotSummary>,
@@ -403,88 +475,17 @@ pub const fn select_active_slot(
             };
         }
     }
-
     if streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
-        let failed_sectors = match (slot_a, slot_b) {
-            (Some(_), Some(_)) => FailedSectors::BOTH,
-            (Some(_), None) => FailedSectors::SLOT_A,
-            (None, Some(_)) => FailedSectors::SLOT_B,
-            (None, None) => FailedSectors::NONE,
-        };
         return SlotSelection {
             choice: ConfigLoadChoice::CompiledDefaults,
-            failed_sectors,
+            failed_sectors: present_failed_sectors(slot_a, slot_b),
         };
     }
-
     if streak >= BOOT_LOOP_THRESHOLD {
-        return match (slot_a, slot_b) {
-            (Some(a), Some(b)) => {
-                if a.seq > b.seq {
-                    SlotSelection {
-                        choice: ConfigLoadChoice::Rollback {
-                            sector: PersistentConfigStore::SECTOR_B,
-                            seq: b.seq,
-                            len: b.len,
-                        },
-                        failed_sectors: FailedSectors::SLOT_A,
-                    }
-                } else {
-                    SlotSelection {
-                        choice: ConfigLoadChoice::Rollback {
-                            sector: PersistentConfigStore::SECTOR_A,
-                            seq: a.seq,
-                            len: a.len,
-                        },
-                        failed_sectors: FailedSectors::SLOT_B,
-                    }
-                }
-            }
-            (Some(_), None) => SlotSelection {
-                choice: ConfigLoadChoice::CompiledDefaults,
-                failed_sectors: FailedSectors::SLOT_A,
-            },
-            (None, Some(_)) => SlotSelection {
-                choice: ConfigLoadChoice::CompiledDefaults,
-                failed_sectors: FailedSectors::SLOT_B,
-            },
-            (None, None) => SlotSelection {
-                choice: ConfigLoadChoice::CompiledDefaults,
-                failed_sectors: FailedSectors::NONE,
-            },
-        };
+        return select_rollback_slot(slot_a, slot_b);
     }
-
-    let choice = match (slot_a, slot_b) {
-        (Some(a), Some(b)) => {
-            if a.seq > b.seq {
-                ConfigLoadChoice::Primary {
-                    sector: PersistentConfigStore::SECTOR_A,
-                    seq: a.seq,
-                    len: a.len,
-                }
-            } else {
-                ConfigLoadChoice::Primary {
-                    sector: PersistentConfigStore::SECTOR_B,
-                    seq: b.seq,
-                    len: b.len,
-                }
-            }
-        }
-        (Some(a), None) => ConfigLoadChoice::Primary {
-            sector: PersistentConfigStore::SECTOR_A,
-            seq: a.seq,
-            len: a.len,
-        },
-        (None, Some(b)) => ConfigLoadChoice::Primary {
-            sector: PersistentConfigStore::SECTOR_B,
-            seq: b.seq,
-            len: b.len,
-        },
-        (None, None) => ConfigLoadChoice::CompiledDefaults,
-    };
     SlotSelection {
-        choice,
+        choice: select_primary_choice(slot_a, slot_b),
         failed_sectors: FailedSectors::NONE,
     }
 }
