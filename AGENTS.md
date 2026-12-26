@@ -19,7 +19,8 @@
 
 ## 2. Anti-Apotheosis & Self-Maintaining `ARCHITECTURE.md` Registry
 1. **One Thing · One Place · One Way:** Each module and struct owns **one** clear domain responsibility — no `Coordinator`/`Manager`/`Utils` grab-bags.
-2. **Self-Maintaining Protocol:**
+2. **Anti-Pyramid / Readability & Maintainability:** Prefer flat `let ... else` / `?` early-return guard clauses (`<= 3` nesting levels, `<= 60–80` line handlers); model multi-branch FSMs as exhaustive `match (state, event)` over explicit enums instead of `bool` flag soup; lay out actions vertically with narrow borrows (extract cohesive helpers for distinct phases); move large inline `#[cfg(test)]` / `#[cfg(kani)]` tails into sibling `tests.rs` / `kani_proofs.rs` files when a module grows.
+3. **Self-Maintaining Protocol:**
    - **Before editing** any crate, read its `AGENTS.md` and `ARCHITECTURE.md`.
    - **In the same change** that adds/renames/deletes a module, shifts a transition, alters retention/flash layouts, or changes a proof, update both the crate's `ARCHITECTURE.md` and root [`ARCHITECTURE.md`](ARCHITECTURE.md).
    - **Mechanical Drift Gate:** Run `python3 tools/check_architecture_docs.py` on every change.
