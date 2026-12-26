@@ -157,7 +157,7 @@ fn wake_scheduler_and_clock_retention_enforce_headroom_exempt_budget_and_flags()
     assert!(SleepClockState::load_from_storage(&words).is_ok());
 
     let lock = SleepLock::new();
-    let g = lock.acquire_no_deep_sleep();
+    let g = lock.acquire_no_deep_sleep().expect("acquire deep");
     assert!(lock.can_light_sleep() && !lock.can_deep_sleep());
     drop(g);
     assert!(lock.can_deep_sleep());
@@ -471,18 +471,16 @@ fn linear_obligations_clean_surrender_and_abort_paths() {
         tx_abort.next_generation(),
         SlotGeneration::new(1).expect("g1")
     );
-    tx_abort.abort_and_quarantine(&mut flash).expect("abort");
+    tx_abort.abort_and_quarantine().expect("abort");
     assert!(!store.committed_this_boot());
 
     let mut verify = [0u8; 16];
     let mut tx_ok = store
         .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"commit-ok")
         .expect("begin commit");
-    tx_ok
-        .write_payload(&mut flash, b"commit-ok")
-        .expect("write");
+    tx_ok.write_payload(b"commit-ok").expect("write");
     let (sec, gen) = tx_ok
-        .commit_after_payload(&mut store, &mut flash, b"commit-ok", &mut verify)
+        .commit_after_payload(b"commit-ok", &mut verify)
         .expect("commit");
     assert_eq!(sec, SectorIdx::SECTOR_A);
     assert_eq!(gen, SlotGeneration::new(1).expect("g1"));
@@ -498,7 +496,7 @@ fn linear_obligations_clean_surrender_and_abort_paths() {
 
     // 3. SleepLockToken explicit release
     let lock = SleepLock::new();
-    let tok = lock.acquire_linear_no_light_sleep();
+    let tok = lock.acquire_linear_no_light_sleep().expect("acquire light");
     assert_eq!(tok.level(), SleepLevel::Light);
     assert!(!lock.can_light_sleep());
     tok.release();
@@ -561,7 +559,60 @@ fn rail_power_guard_silent_drop_trips_drop_bomb() {
 fn sleep_lock_token_silent_drop_trips_drop_bomb() {
     use crate::sleep_lock::SleepLock;
     let lock = SleepLock::new();
-    let _tok = lock.acquire_linear_no_deep_sleep();
+    let _tok = lock.acquire_linear_no_deep_sleep().expect("acquire deep");
+}
+
+#[test]
+fn sleep_lock_checked_u16_max_fails_closed_without_undercount() {
+    use crate::sleep_lock::{SleepLock, SleepLockCapacityError};
+
+    let lock = SleepLock::new();
+    lock.seed_counts_for_test(u16::MAX, u16::MAX);
+    assert!(!lock.can_light_sleep());
+    assert!(!lock.can_deep_sleep());
+
+    assert_eq!(
+        lock.acquire_no_light_sleep().unwrap_err(),
+        SleepLockCapacityError::LightCounterFull
+    );
+    assert_eq!(
+        lock.acquire_linear_no_light_sleep().unwrap_err(),
+        SleepLockCapacityError::LightCounterFull
+    );
+    assert_eq!(
+        lock.acquire_no_deep_sleep().unwrap_err(),
+        SleepLockCapacityError::DeepCounterFull
+    );
+    assert_eq!(
+        lock.acquire_linear_no_deep_sleep().unwrap_err(),
+        SleepLockCapacityError::DeepCounterFull
+    );
+    assert_eq!(lock.active_light_guards(), u16::MAX);
+    assert_eq!(lock.active_deep_guards(), u16::MAX);
+    assert!(!lock.can_light_sleep());
+    assert!(!lock.can_deep_sleep());
+
+    // At u16::MAX - 1, exactly one more acquisition succeeds; the next fails closed,
+    // and releasing the acquired token restores u16::MAX - 1 (never 0).
+    lock.seed_counts_for_test(u16::MAX - 1, u16::MAX - 1);
+    let tok_l = lock.acquire_linear_no_light_sleep().expect("fits at MAX-1");
+    let tok_d = lock.acquire_linear_no_deep_sleep().expect("fits at MAX-1");
+    assert_eq!(lock.active_light_guards(), u16::MAX);
+    assert_eq!(lock.active_deep_guards(), u16::MAX);
+    assert_eq!(
+        lock.acquire_no_light_sleep().unwrap_err(),
+        SleepLockCapacityError::LightCounterFull
+    );
+    assert_eq!(
+        lock.acquire_no_deep_sleep().unwrap_err(),
+        SleepLockCapacityError::DeepCounterFull
+    );
+    tok_l.release();
+    tok_d.release();
+    assert_eq!(lock.active_light_guards(), u16::MAX - 1);
+    assert_eq!(lock.active_deep_guards(), u16::MAX - 1);
+    assert!(!lock.can_light_sleep());
+    assert!(!lock.can_deep_sleep());
 }
 
 #[test]

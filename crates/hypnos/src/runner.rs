@@ -6,7 +6,7 @@ use core::future::Future;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use miser::sleep_lock::SleepLock;
+use miser::sleep_lock::{SleepLock, SleepLockCapacityError};
 use miser::wake_hooks::{HookSpec, WakePlan, WakeQueue, WakeScheduler};
 
 /// Outcome summary of one standalone maintenance wake cycle (no mandatory radio/app work).
@@ -204,13 +204,13 @@ impl<const N: usize> HypnosRunner<N> {
         early_window_ms: u32,
         mandatory: Mandatory,
         mut run_hook: HookFn,
-    ) -> WakeCycleReport<N, Out>
+    ) -> Result<WakeCycleReport<N, Out>, SleepLockCapacityError>
     where
         Mandatory: Future<Output = Out>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
-        let _light_guard = lock.acquire_no_light_sleep();
+        let _light_guard = lock.acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
@@ -241,14 +241,14 @@ impl<const N: usize> HypnosRunner<N> {
             )
             .await;
 
-        WakeCycleReport {
+        Ok(WakeCycleReport {
             mandatory_output,
             plan,
             overlap_executed,
             overlap_deferred,
             post_wake_executed,
             post_wake_deferred,
-        }
+        })
     }
 
     /// Run all due or queued maintenance hooks in a standalone wake cycle (without mandatory
@@ -266,12 +266,12 @@ impl<const N: usize> HypnosRunner<N> {
         next_radio_deadline: Option<Instant>,
         early_window_ms: u32,
         mut run_hook: HookFn,
-    ) -> StandaloneWakeReport<N>
+    ) -> Result<StandaloneWakeReport<N>, SleepLockCapacityError>
     where
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
-        let _light_guard = lock.acquire_no_light_sleep();
+        let _light_guard = lock.acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
@@ -290,11 +290,11 @@ impl<const N: usize> HypnosRunner<N> {
             )
             .await;
 
-        StandaloneWakeReport {
+        Ok(StandaloneWakeReport {
             plan,
             executed: ov_exec.saturating_add(pw_exec),
             deferred: ov_def.saturating_add(pw_def),
-        }
+        })
     }
 
     /// Sleep until `deadline`, waking early to service any due maintenance hooks (`RC_CAL_HOOK_ID`,
@@ -310,7 +310,7 @@ impl<const N: usize> HypnosRunner<N> {
         deadline: Instant,
         early_window_ms: u32,
         mut run_hook: HookFn,
-    ) -> (u16, u16)
+    ) -> Result<(u16, u16), SleepLockCapacityError>
     where
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
@@ -340,7 +340,7 @@ impl<const N: usize> HypnosRunner<N> {
             }
             let rep = self
                 .run_standalone_due(lock, Some(deadline), early_window_ms, &mut run_hook)
-                .await;
+                .await?;
             total_executed = total_executed.saturating_add(u16::from(rep.executed));
             total_deferred = total_deferred.saturating_add(u16::from(rep.deferred));
             if rep.executed == 0 {
@@ -352,7 +352,7 @@ impl<const N: usize> HypnosRunner<N> {
                 break;
             }
         }
-        (total_executed, total_deferred)
+        Ok((total_executed, total_deferred))
     }
 
     /// Sleep until the earliest due hook or `max_sleep`, whichever comes first.

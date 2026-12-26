@@ -193,7 +193,8 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
             ran.push(id);
             async move { id != 0 }
         },
-    ));
+    ))
+    .expect("forced wake");
     assert_eq!(report.mandatory_output, 42);
     assert_eq!(report.overlap_executed, 0);
     assert_eq!(report.overlap_deferred, 1);
@@ -210,7 +211,8 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
         0,
         async { 7u32 },
         |_| async { true },
-    ));
+    ))
+    .expect("forced wake tight");
     assert_eq!(report2.mandatory_output, 7);
     assert_eq!(report2.post_wake_executed, 0);
     assert!(lock.can_deep_sleep());
@@ -619,7 +621,8 @@ fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_relea
             ran.push(id);
             async { true }
         }),
-    );
+    )
+    .expect("standalone due");
     assert_eq!(rep.executed, 1);
     assert_eq!(ran, std::vec![1]);
     assert!(lock.can_deep_sleep());
@@ -630,7 +633,8 @@ fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_relea
     let (exec_cnt, _def_cnt) = block_on(runner.sleep_and_service_until(&lock, deadline, 0, |id| {
         serviced.push(id);
         async { true }
-    }));
+    }))
+    .expect("sleep_and_service_until");
     assert!(exec_cnt >= 1, "expected at least one early standalone wake");
     assert!(serviced.contains(&1));
     assert!(Instant::now() >= deadline);
@@ -653,7 +657,7 @@ fn async_flash_write_tx_commit_abort_and_typed_commit() {
             .unwrap();
         assert_eq!(tx_abort.target_sector(), SectorIdx::SECTOR_A);
         assert_eq!(tx_abort.next_generation(), SlotGeneration::new(1).unwrap());
-        tx_abort.abort_and_quarantine(&mut flash).await.unwrap();
+        tx_abort.abort_and_quarantine().await.unwrap();
         assert!(!store.committed_this_boot());
 
         let mut verify = [0u8; 32];
@@ -661,9 +665,9 @@ fn async_flash_write_tx_commit_abort_and_typed_commit() {
             .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"async-v1")
             .await
             .unwrap();
-        tx_ok.write_payload(&mut flash, b"async-v1").await.unwrap();
+        tx_ok.write_payload(b"async-v1").await.unwrap();
         let (sec, gen) = tx_ok
-            .commit_after_payload(&mut store, &mut flash, b"async-v1", &mut verify)
+            .commit_after_payload(b"async-v1", &mut verify)
             .await
             .unwrap();
         assert_eq!(sec, SectorIdx::SECTOR_A);
@@ -704,4 +708,202 @@ fn async_flash_write_tx_silent_drop_trips_drop_bomb() {
             .await
             .unwrap();
     });
+}
+
+/// Async NOR flash wrapper that yields `Poll::Pending` once on a configured operation,
+/// allowing deterministic future-cancellation testing across `.await` suspension points.
+struct PendingOnceFlash<F> {
+    inner: F,
+    pending_program_header: bool,
+    pending_erase: bool,
+}
+
+impl<F> PendingOnceFlash<F> {
+    fn new(inner: F) -> Self {
+        Self {
+            inner,
+            pending_program_header: false,
+            pending_erase: false,
+        }
+    }
+}
+
+struct YieldOnce {
+    yielded: bool,
+}
+
+impl core::future::Future for YieldOnce {
+    type Output = ();
+    fn poll(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<()> {
+        if !self.yielded {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        } else {
+            core::task::Poll::Ready(())
+        }
+    }
+}
+
+impl<F: crate::flash::AsyncNorFlashRegion> crate::flash::AsyncNorFlashRegion
+    for PendingOnceFlash<F>
+{
+    fn sector_count(&self) -> usize {
+        self.inner.sector_count()
+    }
+
+    fn read(&mut self, sector: usize, offset: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        self.inner.read(sector, offset, out)
+    }
+
+    async fn program_word(
+        &mut self,
+        sector: usize,
+        offset: usize,
+        word: u32,
+    ) -> Result<(), StorageError> {
+        self.inner.program_word(sector, offset, word).await
+    }
+
+    async fn erase_sector(&mut self, sector: usize) -> Result<(), StorageError> {
+        if self.pending_erase {
+            YieldOnce { yielded: false }.await;
+        }
+        self.inner.erase_sector(sector).await
+    }
+
+    async fn program_bytes(
+        &mut self,
+        sector: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        if self.pending_program_header && offset == 0 {
+            self.pending_program_header = false;
+            YieldOnce { yielded: false }.await;
+        }
+        self.inner.program_bytes(sector, offset, data).await
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "AsyncFlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+)]
+fn async_flash_write_tx_cancelled_commit_pending_trips_drop_bomb() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let inner = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut flash = PendingOnceFlash::new(inner);
+    let mut store = block_on(AsyncPersistentConfigStore::open(&mut flash)).unwrap();
+    block_on(store.record_boot_start(&mut flash)).unwrap();
+    block_on(store.mark_boot_healthy(&mut flash)).unwrap();
+
+    // Arm single Pending on header write (offset == 0) inside commit_after_payload().
+    flash.pending_program_header = true;
+
+    let payload = b"cancel-commit";
+    let mut tx =
+        block_on(store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, payload)).unwrap();
+    block_on(tx.write_payload(payload)).unwrap();
+
+    let mut verify = [0u8; 32];
+    let mut fut = core::pin::pin!(tx.commit_after_payload(payload, &mut verify));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    // Dropping `fut` while suspended at `.await` MUST trip the drop-bomb.
+}
+
+#[test]
+#[should_panic(
+    expected = "AsyncFlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+)]
+fn async_flash_write_tx_cancelled_abort_pending_trips_drop_bomb() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let inner = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut flash = PendingOnceFlash::new(inner);
+    let mut store = block_on(AsyncPersistentConfigStore::open(&mut flash)).unwrap();
+    block_on(store.record_boot_start(&mut flash)).unwrap();
+    block_on(store.mark_boot_healthy(&mut flash)).unwrap();
+
+    // Yield once on every erase_sector(); block_on drives begin_commit's erase to completion,
+    // then manual poll of abort_and_quarantine() suspends on Poll::Pending.
+    flash.pending_erase = true;
+
+    let payload = b"cancel-abort";
+    let tx =
+        block_on(store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, payload)).unwrap();
+
+    let mut fut = core::pin::pin!(tx.abort_and_quarantine());
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    // Dropping `fut` while suspended at `.await` MUST trip the drop-bomb.
+}
+
+#[test]
+#[should_panic(
+    expected = "AsyncFlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+)]
+fn async_flash_write_tx_cancelled_quarantine_erase_pending_trips_drop_bomb() {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let inner = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut flash = PendingOnceFlash::new(inner);
+    let mut store = block_on(AsyncPersistentConfigStore::open(&mut flash)).unwrap();
+    block_on(store.record_boot_start(&mut flash)).unwrap();
+    block_on(store.mark_boot_healthy(&mut flash)).unwrap();
+
+    // Yield once on every erase_sector(); begin_commit drives its erase via block_on,
+    // then commit_after_payload without write_payload() enters the error-path quarantine
+    // erase_sector().await and suspends on Poll::Pending.
+    flash.pending_erase = true;
+
+    let payload = b"cancel-quarantine";
+    let tx =
+        block_on(store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, payload)).unwrap();
+
+    let mut verify = [0u8; 32];
+    let mut fut = core::pin::pin!(tx.commit_after_payload(payload, &mut verify));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    // Dropping `fut` while suspended in error-path quarantine MUST trip the drop-bomb.
+}
+
+#[test]
+fn async_flash_write_tx_pending_then_completed_disarms_cleanly() {
+    let inner = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+    let mut flash = PendingOnceFlash::new(inner);
+    let mut store = block_on(AsyncPersistentConfigStore::open(&mut flash)).unwrap();
+    block_on(store.record_boot_start(&mut flash)).unwrap();
+    block_on(store.mark_boot_healthy(&mut flash)).unwrap();
+
+    // Yield Pending on both erase and header program, then poll to completion via block_on.
+    flash.pending_erase = true;
+    flash.pending_program_header = true;
+
+    let tx_abort =
+        block_on(store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"ok-abort"))
+            .unwrap();
+    block_on(tx_abort.abort_and_quarantine()).unwrap();
+    assert!(!store.committed_this_boot());
+
+    let mut verify = [0u8; 32];
+    let mut tx_ok =
+        block_on(store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"ok-commit"))
+            .unwrap();
+    block_on(tx_ok.write_payload(b"ok-commit")).unwrap();
+    let (sec, gen) = block_on(tx_ok.commit_after_payload(b"ok-commit", &mut verify)).unwrap();
+    assert_eq!(sec, miser::storage::SectorIdx::SECTOR_A);
+    assert_eq!(gen, miser::storage::SlotGeneration::new(1).unwrap());
+    assert!(store.committed_this_boot());
 }

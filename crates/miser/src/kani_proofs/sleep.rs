@@ -70,22 +70,34 @@ fn proof_sleep_lock_nested_light_and_deep_guards() {
 
     {
         let gd1 = if hd1 {
-            Some(lock.acquire_no_deep_sleep())
+            match lock.acquire_no_deep_sleep() {
+                Ok(g) => Some(g),
+                Err(_) => panic!("acquire_no_deep_sleep must succeed"),
+            }
         } else {
             None
         };
         let gd2 = if hd2 {
-            Some(lock.acquire_no_deep_sleep())
+            match lock.acquire_no_deep_sleep() {
+                Ok(g) => Some(g),
+                Err(_) => panic!("acquire_no_deep_sleep must succeed"),
+            }
         } else {
             None
         };
         let gl1 = if hl1 {
-            Some(lock.acquire_no_light_sleep())
+            match lock.acquire_no_light_sleep() {
+                Ok(g) => Some(g),
+                Err(_) => panic!("acquire_no_light_sleep must succeed"),
+            }
         } else {
             None
         };
         let gl2 = if hl2 {
-            Some(lock.acquire_no_light_sleep())
+            match lock.acquire_no_light_sleep() {
+                Ok(g) => Some(g),
+                Err(_) => panic!("acquire_no_light_sleep must succeed"),
+            }
         } else {
             None
         };
@@ -104,6 +116,104 @@ fn proof_sleep_lock_nested_light_and_deep_guards() {
     );
     kani::cover!(hd1 && hd2 && !hl1 && !hl2, "deep-only allows light sleep");
     kani::cover!(hl1 && hl2, "nested light inhibits all sleep");
+}
+
+/// Proof #19: Checked `SleepLock` `u16::MAX` acquisition fails closed and never undercounts.
+#[kani::proof]
+fn proof_sleep_lock_checked_u16_max_no_overflow_or_undercount() {
+    use crate::sleep_lock::SleepLockCapacityError;
+
+    let lock = SleepLock::new();
+    let at_max: bool = kani::any();
+    let use_linear: bool = kani::any();
+    let is_light: bool = kani::any();
+
+    let seed = if at_max { u16::MAX } else { u16::MAX - 1 };
+    if is_light {
+        lock.seed_counts_for_test(seed, 0);
+    } else {
+        lock.seed_counts_for_test(0, seed);
+    }
+
+    match (at_max, is_light, use_linear) {
+        (true, true, true) => {
+            assert!(matches!(
+                lock.acquire_linear_no_light_sleep(),
+                Err(SleepLockCapacityError::LightCounterFull)
+            ));
+            assert!(lock.active_light_guards() == u16::MAX && !lock.can_light_sleep());
+        }
+        (true, true, false) => {
+            assert!(matches!(
+                lock.acquire_no_light_sleep(),
+                Err(SleepLockCapacityError::LightCounterFull)
+            ));
+            assert!(lock.active_light_guards() == u16::MAX && !lock.can_light_sleep());
+        }
+        (true, false, true) => {
+            assert!(matches!(
+                lock.acquire_linear_no_deep_sleep(),
+                Err(SleepLockCapacityError::DeepCounterFull)
+            ));
+            assert!(lock.active_deep_guards() == u16::MAX && !lock.can_deep_sleep());
+        }
+        (true, false, false) => {
+            assert!(matches!(
+                lock.acquire_no_deep_sleep(),
+                Err(SleepLockCapacityError::DeepCounterFull)
+            ));
+            assert!(lock.active_deep_guards() == u16::MAX && !lock.can_deep_sleep());
+        }
+        (false, true, true) => {
+            let Ok(tok) = lock.acquire_linear_no_light_sleep() else {
+                panic!("u16::MAX - 1 must accept one more light token");
+            };
+            assert!(matches!(
+                lock.acquire_linear_no_light_sleep(),
+                Err(SleepLockCapacityError::LightCounterFull)
+            ));
+            tok.release();
+            assert!(lock.active_light_guards() == u16::MAX - 1 && !lock.can_light_sleep());
+        }
+        (false, true, false) => {
+            let Ok(g) = lock.acquire_no_light_sleep() else {
+                panic!("u16::MAX - 1 must accept one more light guard");
+            };
+            assert!(matches!(
+                lock.acquire_no_light_sleep(),
+                Err(SleepLockCapacityError::LightCounterFull)
+            ));
+            g.release();
+            assert!(lock.active_light_guards() == u16::MAX - 1 && !lock.can_light_sleep());
+        }
+        (false, false, true) => {
+            let Ok(tok) = lock.acquire_linear_no_deep_sleep() else {
+                panic!("u16::MAX - 1 must accept one more deep token");
+            };
+            assert!(matches!(
+                lock.acquire_linear_no_deep_sleep(),
+                Err(SleepLockCapacityError::DeepCounterFull)
+            ));
+            tok.release();
+            assert!(lock.active_deep_guards() == u16::MAX - 1 && !lock.can_deep_sleep());
+        }
+        (false, false, false) => {
+            let Ok(g) = lock.acquire_no_deep_sleep() else {
+                panic!("u16::MAX - 1 must accept one more deep guard");
+            };
+            assert!(matches!(
+                lock.acquire_no_deep_sleep(),
+                Err(SleepLockCapacityError::DeepCounterFull)
+            ));
+            g.release();
+            assert!(lock.active_deep_guards() == u16::MAX - 1 && !lock.can_deep_sleep());
+        }
+    }
+
+    kani::cover!(at_max && is_light, "light counter full fails closed");
+    kani::cover!(at_max && !is_light, "deep counter full fails closed");
+    kani::cover!(!at_max && use_linear, "u16::MAX - 1 linear acquire+release");
+    kani::cover!(!at_max && !use_linear, "u16::MAX - 1 RAII acquire+release");
 }
 
 /// Proof #8: `SleepPinPlan` count-clamping, enabled-wake validation, and exact 64-bit retained mask.
@@ -312,12 +422,18 @@ fn proof_deep_sleep_permit_and_wake_pin_split() {
 
     let lock = SleepLock::new();
     let _gl = if hold_light {
-        Some(lock.acquire_no_light_sleep())
+        match lock.acquire_no_light_sleep() {
+            Ok(g) => Some(g),
+            Err(_) => panic!("acquire_no_light_sleep must succeed"),
+        }
     } else {
         None
     };
     let _gd = if hold_deep {
-        Some(lock.acquire_no_deep_sleep())
+        match lock.acquire_no_deep_sleep() {
+            Ok(g) => Some(g),
+            Err(_) => panic!("acquire_no_deep_sleep must succeed"),
+        }
     } else {
         None
     };

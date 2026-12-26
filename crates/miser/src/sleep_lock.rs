@@ -21,6 +21,16 @@ pub enum SleepLevel {
     Deep = 1,
 }
 
+/// Error returned when a [`SleepLock`] counter reaches `u16::MAX` and cannot
+/// safely track another concurrent guard without risking overflow/undercount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepLockCapacityError {
+    /// Light-sleep inhibitor counter (`no_light`) is at `u16::MAX`.
+    LightCounterFull,
+    /// Deep-sleep inhibitor counter (`no_deep`) is at `u16::MAX`.
+    DeepCounterFull,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     no_light: u16,
@@ -45,53 +55,74 @@ impl SleepLock {
         }
     }
 
-    pub fn acquire_no_deep_sleep(&self) -> SleepGuard<'_> {
+    #[cfg(any(all(test, not(loom)), kani))]
+    pub(crate) fn seed_counts_for_test(&self, no_light: u16, no_deep: u16) {
+        self.counts.set(Counts { no_light, no_deep });
+    }
+
+    pub fn acquire_no_deep_sleep(&self) -> Result<SleepGuard<'_>, SleepLockCapacityError> {
         let mut c = self.counts.get();
-        c.no_deep = c.no_deep.saturating_add(1);
+        let Some(next) = c.no_deep.checked_add(1) else {
+            return Err(SleepLockCapacityError::DeepCounterFull);
+        };
+        c.no_deep = next;
         self.counts.set(c);
-        SleepGuard {
+        Ok(SleepGuard {
             lock: self,
             level: SleepLevel::Deep,
             _not_send: PhantomData,
-        }
+        })
     }
 
-    pub fn acquire_no_light_sleep(&self) -> SleepGuard<'_> {
+    pub fn acquire_no_light_sleep(&self) -> Result<SleepGuard<'_>, SleepLockCapacityError> {
         let mut c = self.counts.get();
-        c.no_light = c.no_light.saturating_add(1);
+        let Some(next) = c.no_light.checked_add(1) else {
+            return Err(SleepLockCapacityError::LightCounterFull);
+        };
+        c.no_light = next;
         self.counts.set(c);
-        SleepGuard {
+        Ok(SleepGuard {
             lock: self,
             level: SleepLevel::Light,
             _not_send: PhantomData,
-        }
+        })
     }
 
     /// Acquire a linear [`SleepLockToken`] inhibiting Deep Sleep that MUST be explicitly
     /// surrendered via [`SleepLockToken::release`] (trips a zero-release-cost drop-bomb
     /// in tests/debug/Kani if silently dropped).
-    pub fn acquire_linear_no_deep_sleep(&self) -> SleepLockToken<'_> {
+    pub fn acquire_linear_no_deep_sleep(
+        &self,
+    ) -> Result<SleepLockToken<'_>, SleepLockCapacityError> {
         let mut c = self.counts.get();
-        c.no_deep = c.no_deep.saturating_add(1);
+        let Some(next) = c.no_deep.checked_add(1) else {
+            return Err(SleepLockCapacityError::DeepCounterFull);
+        };
+        c.no_deep = next;
         self.counts.set(c);
-        SleepLockToken {
+        Ok(SleepLockToken {
             lock: self,
             level: SleepLevel::Deep,
             _not_send: PhantomData,
-        }
+        })
     }
 
     /// Acquire a linear [`SleepLockToken`] inhibiting Light & Deep Sleep that MUST be
     /// explicitly surrendered via [`SleepLockToken::release`].
-    pub fn acquire_linear_no_light_sleep(&self) -> SleepLockToken<'_> {
+    pub fn acquire_linear_no_light_sleep(
+        &self,
+    ) -> Result<SleepLockToken<'_>, SleepLockCapacityError> {
         let mut c = self.counts.get();
-        c.no_light = c.no_light.saturating_add(1);
+        let Some(next) = c.no_light.checked_add(1) else {
+            return Err(SleepLockCapacityError::LightCounterFull);
+        };
+        c.no_light = next;
         self.counts.set(c);
-        SleepLockToken {
+        Ok(SleepLockToken {
             lock: self,
             level: SleepLevel::Light,
             _not_send: PhantomData,
-        }
+        })
     }
 
     pub fn can_light_sleep(&self) -> bool {
@@ -144,7 +175,7 @@ impl SleepLock {
 /// ```compile_fail
 /// use miser::sleep_lock::SleepLock;
 /// let lock = SleepLock::new();
-/// let g = lock.acquire_no_deep_sleep();
+/// let g = lock.acquire_no_deep_sleep().unwrap();
 /// let _g2 = g.clone();
 /// ```
 ///
@@ -153,7 +184,7 @@ impl SleepLock {
 /// use miser::sleep_lock::SleepLock;
 /// let lock = SleepLock::new();
 /// {
-///     let _g = lock.acquire_no_deep_sleep();
+///     let _g = lock.acquire_no_deep_sleep().unwrap();
 ///     assert!(lock.can_light_sleep());
 ///     assert!(!lock.can_deep_sleep());
 /// }
@@ -195,7 +226,7 @@ impl Drop for SleepGuard<'_> {
 /// use miser::sleep_lock::SleepLock;
 /// fn require_clone<T: Clone>(_: T) {}
 /// let lock = SleepLock::new();
-/// let tok = lock.acquire_linear_no_deep_sleep();
+/// let tok = lock.acquire_linear_no_deep_sleep().unwrap();
 /// require_clone(tok);
 /// ```
 ///
@@ -203,7 +234,7 @@ impl Drop for SleepGuard<'_> {
 /// ```
 /// use miser::sleep_lock::{SleepLevel, SleepLock};
 /// let lock = SleepLock::new();
-/// let tok = lock.acquire_linear_no_deep_sleep();
+/// let tok = lock.acquire_linear_no_deep_sleep().unwrap();
 /// assert_eq!(tok.level(), SleepLevel::Deep);
 /// assert!(!lock.can_deep_sleep());
 /// tok.release();
@@ -396,7 +427,7 @@ pub enum DeepSleepDenyReason {
 /// let permit = DeepSleepPermit::try_new(&lock, &plan, ctx).unwrap();
 /// assert!(permit.timer_armed());
 /// assert_eq!(permit.max_wake_pin(), 21);
-/// let _guard = lock.acquire_no_deep_sleep();
+/// let _guard = lock.acquire_no_deep_sleep().unwrap();
 /// assert_eq!(
 ///     DeepSleepPermit::try_new(&lock, &plan, ctx).unwrap_err(),
 ///     DeepSleepDenyReason::SleepLocked

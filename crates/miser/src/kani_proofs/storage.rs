@@ -455,9 +455,15 @@ fn proof_linear_obligations_and_domain_newtypes() {
     let lock = SleepLock::new();
     let use_light: bool = kani::any();
     let tok = if use_light {
-        lock.acquire_linear_no_light_sleep()
+        match lock.acquire_linear_no_light_sleep() {
+            Ok(t) => t,
+            Err(_) => panic!("acquire_linear_no_light_sleep must succeed"),
+        }
     } else {
-        lock.acquire_linear_no_deep_sleep()
+        match lock.acquire_linear_no_deep_sleep() {
+            Ok(t) => t,
+            Err(_) => panic!("acquire_linear_no_deep_sleep must succeed"),
+        }
     };
     assert!(!lock.can_deep_sleep());
     tok.release();
@@ -478,9 +484,9 @@ fn proof_linear_obligations_and_domain_newtypes() {
         Err(_) => panic!("begin_commit must succeed"),
     };
     if do_commit {
-        assert!(tx.write_payload(&mut flash, &PAYLOAD).is_ok());
+        assert!(tx.write_payload(&PAYLOAD).is_ok());
         let mut verify = [0u8; 4];
-        let res = tx.commit_after_payload(&mut store, &mut flash, &PAYLOAD, &mut verify);
+        let res = tx.commit_after_payload(&PAYLOAD, &mut verify);
         let expected_gen = match SlotGeneration::new(1) {
             Some(g) => g,
             None => panic!("1 is non-zero"),
@@ -488,7 +494,7 @@ fn proof_linear_obligations_and_domain_newtypes() {
         assert!(res == Ok((SectorIdx::SECTOR_A, expected_gen)));
         assert!(store.committed_this_boot());
     } else {
-        assert!(tx.abort_and_quarantine(&mut flash).is_ok());
+        assert!(tx.abort_and_quarantine().is_ok());
         assert!(!store.committed_this_boot());
     }
 

@@ -628,9 +628,12 @@ pub const fn plan_slot_commit(
 /// Move-only (`!Clone`, `!Copy`) linear two-phase `"MHCF"` flash-write transaction guard.
 ///
 /// Minted by [`PersistentConfigStore::begin_commit`] after erasing the inactive target
-/// sector. Callers MUST explicitly finalize via [`Self::commit_after_payload`] or
-/// [`Self::abort_and_quarantine`]. Dropping mid-write trips a zero-release-cost drop-bomb
-/// in `test`, `debug_assertions`, and `kani` builds.
+/// sector. Exclusively borrows (`&'a mut`) both its originating [`PersistentConfigStore`]
+/// and `flash` for the transaction's entire lifetime so concurrent transactions and
+/// flash-substitution mistakes are rejected at compile time. Callers MUST explicitly
+/// finalize via [`Self::commit_after_payload`] or [`Self::abort_and_quarantine`]. Dropping
+/// mid-write trips a zero-release-cost drop-bomb in `test`, `debug_assertions`, and `kani`
+/// builds.
 ///
 /// ```compile_fail
 /// use miser::battery::BatteryChemistry;
@@ -644,6 +647,34 @@ pub const fn plan_slot_commit(
 /// require_clone(tx);
 /// ```
 ///
+/// Concurrent transactions on the same store are rejected at compile time:
+/// ```compile_fail
+/// use miser::battery::BatteryChemistry;
+/// use miser::storage::{InMemoryNorFlash, PersistentConfigStore};
+/// let mut flash_a = InMemoryNorFlash::<3>::new();
+/// let mut flash_b = InMemoryNorFlash::<3>::new();
+/// let mut store = PersistentConfigStore::open(&mut flash_a).unwrap();
+/// store.record_boot_start(&mut flash_a).unwrap();
+/// store.mark_boot_healthy(&mut flash_a).unwrap();
+/// let tx1 = store.begin_commit(&mut flash_a, BatteryChemistry::LiIon, 3900, b"abc").unwrap();
+/// let tx2 = store.begin_commit(&mut flash_b, BatteryChemistry::LiIon, 3900, b"def").unwrap();
+/// let _ = (tx1, tx2);
+/// ```
+///
+/// Reusing the same flash in a second transaction (or substituting flash) is rejected at compile time:
+/// ```compile_fail
+/// use miser::battery::BatteryChemistry;
+/// use miser::storage::{InMemoryNorFlash, PersistentConfigStore};
+/// let mut flash = InMemoryNorFlash::<3>::new();
+/// let mut store_a = PersistentConfigStore::open(&mut flash).unwrap();
+/// let mut store_b = PersistentConfigStore::open(&mut flash).unwrap();
+/// store_a.record_boot_start(&mut flash).unwrap();
+/// store_a.mark_boot_healthy(&mut flash).unwrap();
+/// let tx1 = store_a.begin_commit(&mut flash, BatteryChemistry::LiIon, 3900, b"abc").unwrap();
+/// let tx2 = store_b.begin_commit(&mut flash, BatteryChemistry::LiIon, 3900, b"def").unwrap();
+/// let _ = (tx1, tx2);
+/// ```
+///
 /// Compiling twin:
 /// ```
 /// use miser::battery::BatteryChemistry;
@@ -655,24 +686,37 @@ pub const fn plan_slot_commit(
 /// let payload = b"cfg-v1";
 /// let mut verify = [0u8; 16];
 /// let mut tx = store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3900, payload).unwrap();
-/// tx.write_payload(&mut flash, payload).unwrap();
-/// let (sector, gen) = tx
-///     .commit_after_payload(&mut store, &mut flash, payload, &mut verify)
-///     .unwrap();
+/// tx.write_payload(payload).unwrap();
+/// let (sector, gen) = tx.commit_after_payload(payload, &mut verify).unwrap();
 /// assert_eq!(sector, SectorIdx::SECTOR_A);
 /// assert_eq!(gen, SlotGeneration::new(1).unwrap());
 /// ```
 #[must_use = "FlashWriteTx must be finalized via commit_after_payload() or abort_and_quarantine()"]
 #[derive(Debug)]
-pub struct FlashWriteTx {
+pub struct FlashWriteTx<'a, F: NorFlashRegion> {
+    store: &'a mut PersistentConfigStore,
+    flash: &'a mut F,
     target_sector: SectorIdx,
     next_seq: SlotGeneration,
     payload_len: u16,
     crc16: u16,
     payload_written: bool,
+    bomb: FlashWriteTxDropBomb,
 }
 
-impl FlashWriteTx {
+#[derive(Debug)]
+struct FlashWriteTxDropBomb;
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for FlashWriteTxDropBomb {
+    fn drop(&mut self) {
+        panic!(
+            "FlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+        );
+    }
+}
+
+impl<'a, F: NorFlashRegion> FlashWriteTx<'a, F> {
     #[inline]
     pub const fn target_sector(&self) -> SectorIdx {
         self.target_sector
@@ -689,15 +733,12 @@ impl FlashWriteTx {
     }
 
     /// Program the payload bytes into the erased target sector (before the `"MHCF"` header).
-    pub fn write_payload<F: NorFlashRegion>(
-        &mut self,
-        flash: &mut F,
-        payload: &[u8],
-    ) -> Result<(), StorageError> {
+    pub fn write_payload(&mut self, payload: &[u8]) -> Result<(), StorageError> {
         if payload.len() != self.payload_len as usize {
             return Err(StorageError::PayloadTooLarge);
         }
-        flash.program_bytes(self.target_sector.as_usize(), SLOT_HEADER_LEN, payload)?;
+        self.flash
+            .program_bytes(self.target_sector.as_usize(), SLOT_HEADER_LEN, payload)?;
         self.crc16 = crc16_ccitt_false(payload);
         self.payload_written = true;
         Ok(())
@@ -706,19 +747,21 @@ impl FlashWriteTx {
     /// Program the `"MHCF"` header after payload programming, verify readback, mark
     /// `committed_this_boot`, and disarm. On any failure, quarantines (erases) the target
     /// sector before returning the error.
-    pub fn commit_after_payload<F: NorFlashRegion>(
+    pub fn commit_after_payload(
         self,
-        store: &mut PersistentConfigStore,
-        flash: &mut F,
         expected_payload: &[u8],
         verify_buf: &mut [u8],
     ) -> Result<(SectorIdx, SlotGeneration), StorageError> {
-        let target_sector = self.target_sector;
-        let next_seq = self.next_seq;
-        let payload_len = self.payload_len;
-        let crc16 = self.crc16;
-        let payload_written = self.payload_written;
-        core::mem::forget(self);
+        let Self {
+            store,
+            flash,
+            target_sector,
+            next_seq,
+            payload_len,
+            crc16,
+            payload_written,
+            bomb,
+        } = self;
 
         let sector = target_sector.as_usize();
         if !payload_written
@@ -726,6 +769,7 @@ impl FlashWriteTx {
             || expected_payload.len() > verify_buf.len()
         {
             let _ = flash.erase_sector(sector);
+            core::mem::forget(bomb);
             return Err(StorageError::VerifyFailed);
         }
         let hdr = SlotHeader {
@@ -738,6 +782,7 @@ impl FlashWriteTx {
         };
         if let Err(err) = flash.program_bytes(sector, 0, &hdr.encode()) {
             let _ = flash.erase_sector(sector);
+            core::mem::forget(bomb);
             return Err(err);
         }
         if store.probe_slot(flash, sector)
@@ -747,6 +792,7 @@ impl FlashWriteTx {
             })
         {
             let _ = flash.erase_sector(sector);
+            core::mem::forget(bomb);
             return Err(StorageError::VerifyFailed);
         }
         if flash
@@ -759,32 +805,29 @@ impl FlashWriteTx {
             || &verify_buf[..expected_payload.len()] != expected_payload
         {
             let _ = flash.erase_sector(sector);
+            core::mem::forget(bomb);
             return Err(StorageError::VerifyFailed);
         }
         store.committed_this_boot = true;
+        core::mem::forget(bomb);
         Ok((target_sector, next_seq))
     }
 
     /// Explicitly abort the transaction, erase/quarantine the target sector, and disarm.
-    pub fn abort_and_quarantine<F: NorFlashRegion>(
-        self,
-        flash: &mut F,
-    ) -> Result<(), StorageError> {
-        let sector = self.target_sector.as_usize();
-        core::mem::forget(self);
-        flash.erase_sector(sector)
+    pub fn abort_and_quarantine(self) -> Result<(), StorageError> {
+        let Self {
+            flash,
+            target_sector,
+            bomb,
+            ..
+        } = self;
+        let res = flash.erase_sector(target_sector.as_usize());
+        core::mem::forget(bomb);
+        res
     }
 }
 
-#[cfg(any(test, debug_assertions, kani))]
-impl Drop for FlashWriteTx {
-    fn drop(&mut self) {
-        panic!(
-            "FlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
-        );
-    }
-}
-
+#[derive(Debug)]
 pub struct PersistentConfigStore {
     slot_a: usize,
     slot_b: usize,
@@ -908,15 +951,16 @@ impl PersistentConfigStore {
 
     /// Begin a linear two-phase `"MHCF"` commit transaction on the inactive sector.
     ///
-    /// Erases the target sector and returns a [`FlashWriteTx`] that MUST be finalized via
-    /// [`FlashWriteTx::commit_after_payload`] or [`FlashWriteTx::abort_and_quarantine`].
-    pub fn begin_commit<F: NorFlashRegion>(
-        &self,
-        flash: &mut F,
+    /// Erases the target sector and returns a [`FlashWriteTx`] exclusively bound to `self`
+    /// and `flash` that MUST be finalized via [`FlashWriteTx::commit_after_payload`] or
+    /// [`FlashWriteTx::abort_and_quarantine`].
+    pub fn begin_commit<'a, F: NorFlashRegion>(
+        &'a mut self,
+        flash: &'a mut F,
         chemistry: BatteryChemistry,
         battery_mv: u16,
         payload: &[u8],
-    ) -> Result<FlashWriteTx, StorageError> {
+    ) -> Result<FlashWriteTx<'a, F>, StorageError> {
         let a = self.probe_slot(flash, self.slot_a);
         let b = self.probe_slot(flash, self.slot_b);
         let (target_raw, next_seq_raw) = plan_slot_commit(
@@ -937,11 +981,14 @@ impl PersistentConfigStore {
         };
         flash.erase_sector(target_sector.as_usize())?;
         Ok(FlashWriteTx {
+            store: self,
+            flash,
             target_sector,
             next_seq,
             payload_len: payload.len() as u16,
             crc16: 0,
             payload_written: false,
+            bomb: FlashWriteTxDropBomb,
         })
     }
 
