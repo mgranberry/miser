@@ -6,6 +6,7 @@ use embassy_nrf::pac;
 use embassy_nrf::pac::gpio::vals::{Dir, Drive, Input as InputBuf, Pull as PacPull, Sense};
 use embassy_nrf::Peri;
 use miser::dormant::{IdleAuditReport, IdleLeakFlags};
+use miser::sleep_lock::{DeepSleepPermit, DeepSleepWakeContext};
 use miser::sleep_plan::{ChargerConfig, PowerLatchMode, SleepHoldPin, SleepPinPlan};
 
 /// Highest valid nRF52840 GPIO number (`P0.00..=P0.31` = `0..=31`, `P1.00..=P1.15` = `32..=47`).
@@ -166,14 +167,47 @@ pub fn qspi_flash_deep_power_down(
     cortex_m::asm::delay(320);
 }
 
+/// Build the [`DeepSleepWakeContext`] for nRF52840 System OFF (`max_wake_pin = 47`,
+/// `timer_wake_capable = false`, `autonomous_subsys_awake = false`).
+///
+/// nRF52840 System OFF stops the LFXO RTC and powers down RAM, so `timer_armed == true`
+/// always causes [`DeepSleepPermit::try_new`] to fail closed with
+/// `Err(DeepSleepDenyReason::TimerWakeUnsupported)`.
+#[inline]
+pub const fn nrf52840_system_off_context(
+    timer_armed: bool,
+    allow_power_latch_shutdown: bool,
+) -> DeepSleepWakeContext {
+    DeepSleepWakeContext {
+        max_wake_pin: NRF52840_MAX_PIN,
+        timer_wake_capable: false,
+        timer_armed,
+        autonomous_subsys_awake: false,
+        allow_power_latch_shutdown,
+    }
+}
+
 /// Execute a hardware-agnostic [`SleepPinPlan`] and enter nRF52840 System OFF
 /// inside an interrupt-free critical section.
 ///
-/// Returns immediately without sleeping if USB VBUS is present or if `plan` has
-/// no wake source / power latch configured.
-pub fn enter_system_off_with_plan(plan: &SleepPinPlan, extra_preserved_pins: &[u8]) {
+/// Type-gated on a [`DeepSleepPermit`] minted from `(&SleepLock, &SleepPinPlan,
+/// nrf52840_system_off_context(...))`. Refuses System OFF and returns immediately if
+/// `permit.timer_armed()` is `true` (nRF52840 System OFF cannot timer-wake), if USB VBUS
+/// is present, or if `plan` has neither an unconditional wake source (`<= 47`) nor a
+/// releasable power latch.
+pub fn enter_system_off_with_plan(
+    permit: DeepSleepPermit,
+    plan: &SleepPinPlan,
+    extra_preserved_pins: &[u8],
+) {
+    if permit.timer_armed() {
+        return;
+    }
     cortex_m::interrupt::free(|_| {
-        if usb_vbus_present() || !plan.can_enter_deep_sleep_for_max_pin(NRF52840_MAX_PIN) {
+        if usb_vbus_present()
+            || !(plan.has_unconditional_external_wake_up_to(NRF52840_MAX_PIN)
+                || plan.can_release_power_latch())
+        {
             return;
         }
         if let Some(rail) = plan.power_rail {

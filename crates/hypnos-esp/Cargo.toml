@@ -3,7 +3,7 @@ name = "hypnos-esp"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Espressif ESP32-C3 power-hygiene, RTC_FAST retention, TIMG0 XTAL32K probe, PLL CPU scaling, auto light-sleep, pad-hold, ADC, and TSENS crate built on miser and hypnos"
+description = "Espressif ESP32-C3 / ESP32-S3 power-hygiene, RTC_FAST retention, TIMG0 XTAL32K probe, PLL CPU scaling, auto light-sleep, pad-hold, ADC, and TSENS crate built on miser and hypnos"
 
 [features]
 default = []
@@ -14,6 +14,11 @@ esp32c3 = [
     "esp-hal/esp32c3",
     "esp-rom-sys/esp32c3",
     "esp-rtos?/esp32c3",
+]
+esp32s3 = [
+    "esp-hal/esp32s3",
+    "esp-rom-sys/esp32s3",
+    "esp-rtos?/esp32s3",
 ]
 
 [dependencies]
@@ -27,3 +32,5 @@ nb = "1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("esp32c2", "esp32c5", "esp32c6", "esp32h2", "esp32s3"))'] }
+
+[workspace]

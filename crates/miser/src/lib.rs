@@ -125,7 +125,7 @@ mod tests {
     fn retention_rejects_every_intermediate_torn_cut_and_restores_packed_rtc_margin() {
         let mut ram = [0u32; 4];
         assert!(RtcRetentionSlot::<2>::encode_to_slice(
-            RtcBlockTag::ClockPlan,
+            RtcBlockTag::CLOCK_PLAN,
             1,
             &[11, 22],
             &mut ram,
@@ -134,7 +134,7 @@ mod tests {
             let mut candidate = ram;
             let mut step = 0usize;
             RtcRetentionSlot::<2>::write_committed(
-                RtcBlockTag::ClockPlan,
+                RtcBlockTag::CLOCK_PLAN,
                 1,
                 &[33, 44],
                 |idx, val| {
@@ -146,7 +146,7 @@ mod tests {
                 || {},
             );
             assert_eq!(
-                RtcRetentionSlot::<2>::validate(&candidate, RtcBlockTag::ClockPlan, 1),
+                RtcRetentionSlot::<2>::validate(&candidate, RtcBlockTag::CLOCK_PLAN, 1),
                 Err(RetentionError::EmptyOrTorn)
             );
         }
@@ -226,13 +226,13 @@ mod tests {
         // Non-zero wake_input_count with empty/disabled slots or out-of-range MCU pin MUST NOT allow deep sleep.
         plan.wake_input_count = 2;
         assert!(!plan.can_enter_deep_sleep());
-        plan.wake_inputs[0] = Some(ResolvedDigitalInput {
-            id: 0,
-            pin: 50,
-            pull: InputPull::Up,
-            inverted: true,
-            wake_enabled: false,
-        });
+        plan.wake_inputs[0] = Some(ResolvedDigitalInput::unconditional(
+            0,
+            50,
+            InputPull::Up,
+            true,
+            false,
+        ));
         assert!(!plan.can_enter_deep_sleep());
         assert_eq!(plan.retained_pin_mask(&[]), 0);
         plan.wake_inputs[0].as_mut().unwrap().wake_enabled = true;
@@ -252,13 +252,13 @@ mod tests {
             high: false,
         });
         plan.sleep_hold_count = usize::MAX;
-        plan.wake_inputs[0] = Some(ResolvedDigitalInput {
-            id: 0,
-            pin: 4,
-            pull: InputPull::Up,
-            inverted: true,
-            wake_enabled: true,
-        });
+        plan.wake_inputs[0] = Some(ResolvedDigitalInput::unconditional(
+            0,
+            4,
+            InputPull::Up,
+            true,
+            true,
+        ));
         plan.wake_input_count = MAX_DIGITAL_INPUTS + 5;
 
         assert!(plan.can_enter_deep_sleep());
@@ -291,6 +291,177 @@ mod tests {
         assert_eq!(report.raw_detail, 0x0014_0400);
         assert!(flags.contains(IdleLeakFlags::GPIO_HIGH_ACC));
         assert!(flags.contains(IdleLeakFlags::POWER_OR_CLOCK));
+    }
+
+    #[test]
+    fn hyp01_rtc_allocator_streams_clock_margin_and_client_slots_bit_compatible() {
+        use crate::clocks::{BleSleepClockChoice, LowFreqClockDiscovery, RtcClockRetention};
+        use crate::retention::{RtcAllocator, RtcStorable, RtcWordBank};
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ClientBlock([u32; 3]);
+        impl RtcStorable for ClientBlock {
+            const TAG: RtcBlockTag = RtcBlockTag(0x10);
+            const VERSION: u8 = 1;
+            const PAYLOAD_WORDS: usize = 3;
+            fn payload_word(&self, idx: usize) -> u32 {
+                self.0[idx]
+            }
+            fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+                Ok(Self([read_word(0), read_word(1), read_word(2)]))
+            }
+        }
+
+        // Single shared bank holding RtcClockRetention (4w) + RtcMarginEstimator (21w) + ClientBlock (5w) = 30 words.
+        let mut bank = [0u32; 30];
+        let mut alloc = RtcAllocator::for_bank(&bank);
+        let clk_slot = alloc.carve::<RtcClockRetention>().unwrap();
+        let margin_slot = alloc.carve::<RtcMarginEstimator>().unwrap();
+        let client_slot = alloc.carve::<ClientBlock>().unwrap();
+        assert_eq!(clk_slot.base_word(), 0);
+        assert_eq!(margin_slot.base_word(), 4);
+        assert_eq!(client_slot.base_word(), 25);
+        assert_eq!(alloc.remaining_words(), 0);
+        assert_eq!(
+            alloc.carve::<ClientBlock>().unwrap_err(),
+            RetentionError::BankTooSmall
+        );
+
+        let plan = plan_sleep_clocks(
+            BoardClocks {
+                lfclk: LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm: 631 },
+                hf_xtal_ble_lp_fallback: false,
+            },
+            XtalProbeOutcome::Skipped,
+        );
+        assert_eq!(plan.accuracy_ppm, 631);
+        assert_eq!(plan.ble_sleep_clock, BleSleepClockChoice::MainXtalDivided);
+        assert_eq!(plan.ble_sca_ppm, 500);
+
+        let clk_ret = RtcClockRetention::new(plan, Some(16_384_000));
+        clk_slot.stash(&mut bank, &clk_ret).unwrap();
+        let restored_clk = clk_slot.restore(&bank).unwrap();
+        assert_eq!(restored_clk.last_rc_period_q19, Some(16_384_000));
+        assert_eq!(
+            restored_clk.plan.ble_sleep_clock,
+            BleSleepClockChoice::MainXtalDivided
+        );
+
+        let policy = RtcPolicy {
+            coverage: Coverage::P99,
+            confidence: Confidence::C95,
+        };
+        let mut est = RtcMarginEstimator::new(policy);
+        let _ = est.observe_at(1_000, 1_000_000, 1_000_500, 5_000);
+        margin_slot.stash(&mut bank, &est).unwrap();
+
+        // Verify bit-for-bit compatibility with legacy RtcMarginRetention!
+        let mut legacy = [0u32; RTC_MARGIN_RETENTION_WORDS];
+        assert!(RtcMarginRetention::save_to(&mut legacy, &est));
+        assert_eq!(&bank[4..25], &legacy[..]);
+        assert_eq!(
+            margin_slot.restore(&bank).unwrap().estimate(),
+            est.estimate()
+        );
+
+        let cli = ClientBlock([0xDEAD_BEEF, 0xCAFE_BABE, 42]);
+        let mut bank_slice: &mut [u32] = &mut bank[..];
+        client_slot.stash(&mut bank_slice, &cli).unwrap();
+        assert_eq!(client_slot.restore(&bank_slice), Ok(cli));
+        assert_eq!(bank_slice.len_words(), 30);
+    }
+
+    #[test]
+    fn hyp02_and_hyp03_deep_sleep_permit_and_od139_ble_idle_policy() {
+        use crate::clocks::{
+            BleCompanionController, BleIdleAction, BleIdlePolicy, BleSleepClockChoice,
+            LowFreqClockDiscovery,
+        };
+        use crate::sleep_lock::{DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext};
+        use crate::sleep_plan::{InputPull, PowerLatchMode, ResolvedDigitalInput, SleepPinPlan};
+
+        // PoweredSubsystem wake pin (e.g., LoRa DIO1) only permits deep sleep when autonomous_subsys_awake == true.
+        let mut plan = SleepPinPlan::empty();
+        plan.wake_inputs[0] = Some(ResolvedDigitalInput::powered_subsystem(
+            0,
+            10,
+            InputPull::None,
+            false,
+            true,
+        ));
+        plan.wake_input_count = 1;
+        assert!(!plan.has_unconditional_external_wake_up_to(21));
+        assert!(plan.has_powered_subsystem_wake_up_to(21));
+        assert!(!plan.can_enter_wakeable_deep_sleep_for_max_pin(21, false, false, false));
+        assert!(plan.can_enter_wakeable_deep_sleep_for_max_pin(21, false, false, true));
+
+        // Power latch alone is NOT wakeable deep sleep unless allow_power_latch_shutdown is true.
+        let mut latch_only = SleepPinPlan::empty();
+        latch_only.power_latch = PowerLatchMode::HoldPin {
+            enable_pin: 13,
+            button_pin: None,
+        };
+        let lock = SleepLock::new();
+        assert_eq!(
+            DeepSleepPermit::try_new(
+                &lock,
+                &latch_only,
+                DeepSleepWakeContext::wakeable(47, false, false, false),
+            )
+            .unwrap_err(),
+            DeepSleepDenyReason::NoWakeSource
+        );
+        assert!(DeepSleepPermit::try_new(
+            &lock,
+            &latch_only,
+            DeepSleepWakeContext {
+                max_wake_pin: 47,
+                timer_wake_capable: false,
+                timer_armed: false,
+                autonomous_subsys_awake: false,
+                allow_power_latch_shutdown: true,
+            },
+        )
+        .is_ok());
+
+        // nRF52840 System OFF with timer_armed == true MUST fail closed with TimerWakeUnsupported.
+        assert_eq!(
+            DeepSleepPermit::try_new(
+                &lock,
+                &plan,
+                DeepSleepWakeContext::wakeable(47, false, true, true),
+            )
+            .unwrap_err(),
+            DeepSleepDenyReason::TimerWakeUnsupported
+        );
+
+        // OD-139 RC cases: p50 = 631 ppm, p95 = 3145 ppm -> MainXtalDivided -> DisconnectAfterIdle.
+        for ppm in [631u16, 3_145] {
+            let p = plan_sleep_clocks(
+                BoardClocks {
+                    lfclk: LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm: ppm },
+                    hf_xtal_ble_lp_fallback: false,
+                },
+                XtalProbeOutcome::Skipped,
+            );
+            assert_eq!(p.accuracy_ppm, ppm);
+            assert_eq!(p.ble_sleep_clock, BleSleepClockChoice::MainXtalDivided);
+            assert_eq!(p.ble_sca_ppm, 500);
+            let policy = BleIdlePolicy::for_ble_clock(p.ble_sleep_clock, 30_000);
+            assert_eq!(
+                policy,
+                BleIdlePolicy::DisconnectAfterIdle {
+                    idle_timeout_ms: 30_000
+                }
+            );
+            let mut ctrl = BleCompanionController::new(policy);
+            ctrl.on_connect(1_000);
+            assert_eq!(ctrl.evaluate(30_999), BleIdleAction::None);
+            assert_eq!(ctrl.evaluate(31_000), BleIdleAction::Disconnect);
+            ctrl.on_activity(30_500);
+            assert_eq!(ctrl.evaluate(31_000), BleIdleAction::None);
+            assert_eq!(ctrl.evaluate(60_500), BleIdleAction::Disconnect);
+        }
     }
 }
 

@@ -251,41 +251,42 @@ impl RtcMarginEstimator {
         self.policy
     }
 
-    pub fn encode_retention_payload(&self) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
-        let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
-        let fast_next = (self.fast.next & 0x07) as u8;
-        payload[0] = u32::from(encode_policy_bits(self.policy))
-            | (u32::from(self.quiet) << 8)
-            | (u32::from(fast_next) << 16);
-        payload[1] = self.margin;
-        payload[2] = self.fast.ppm;
-
-        let mut i = 0usize;
-        while i < 4 {
-            let lo = u32::from(self.fast.recent[i * 2]);
-            let hi = u32::from(self.fast.recent[i * 2 + 1]);
-            payload[3 + i] = lo | (hi << 16);
-            i += 1;
+    /// Return word `idx` (`0..RTC_MARGIN_PAYLOAD_WORDS`) of the packed retention payload
+    /// without allocating a `[u32; 19]` stack buffer.
+    pub fn retention_payload_word(&self, idx: usize) -> u32 {
+        match idx {
+            0 => {
+                let fast_next = (self.fast.next & 0x07) as u8;
+                u32::from(encode_policy_bits(self.policy))
+                    | (u32::from(self.quiet) << 8)
+                    | (u32::from(fast_next) << 16)
+            }
+            1 => self.margin,
+            2 => self.fast.ppm,
+            3..=6 => {
+                let pair = idx - 3;
+                let lo = u32::from(self.fast.recent[pair * 2]);
+                let hi = u32::from(self.fast.recent[pair * 2 + 1]);
+                lo | (hi << 16)
+            }
+            7..=12 => epoch_word(&self.current, idx - 7),
+            13..=18 => epoch_word(&self.previous, idx - 13),
+            _ => 0,
         }
-        write_epoch(&self.current, &mut payload, 7);
-        write_epoch(&self.previous, &mut payload, 13);
-        payload
     }
 
-    pub fn decode_retention_payload(
-        payload: &[u32; RTC_MARGIN_PAYLOAD_WORDS],
-        expected_policy: RtcPolicy,
-    ) -> Option<Self> {
-        let meta = payload[0];
+    /// Decode a retention payload by streaming words `0..RTC_MARGIN_PAYLOAD_WORDS` via `read_word`.
+    pub fn decode_retention_words(read_word: impl Fn(usize) -> u32) -> Option<Self> {
+        let meta = read_word(0);
         let policy_bits = (meta & 0xFF) as u8;
         let quiet = ((meta >> 8) & 0xFF) as u8;
         let fast_next = ((meta >> 16) & 0xFF) as usize;
-        if (meta >> 24) != 0 || policy_bits != encode_policy_bits(expected_policy) || fast_next >= 8
-        {
+        if (meta >> 24) != 0 || fast_next >= 8 {
             return None;
         }
-        let margin = payload[1];
-        let fast_ppm = payload[2];
+        let policy = decode_policy_bits(policy_bits)?;
+        let margin = read_word(1);
+        let fast_ppm = read_word(2);
         if margin > RC_STOCK_FALLBACK_PPM || fast_ppm > RC_STOCK_FALLBACK_PPM {
             return None;
         }
@@ -293,16 +294,16 @@ impl RtcMarginEstimator {
         let mut recent = [0u16; 8];
         let mut r = 0usize;
         while r < 4 {
-            let w = payload[3 + r];
+            let w = read_word(3 + r);
             recent[r * 2] = (w & 0xFFFF) as u16;
             recent[r * 2 + 1] = (w >> 16) as u16;
             r += 1;
         }
-        let current = read_epoch(payload, 7)?;
-        let previous = read_epoch(payload, 13)?;
+        let current = read_epoch_streaming(&read_word, 7)?;
+        let previous = read_epoch_streaming(&read_word, 13)?;
 
         Some(Self {
-            policy: expected_policy,
+            policy,
             fast: FastEnvelope {
                 recent,
                 next: fast_next,
@@ -315,6 +316,27 @@ impl RtcMarginEstimator {
             previous_period: 0,
             previous_ms: 0,
         })
+    }
+
+    pub fn encode_retention_payload(&self) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
+        let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
+        let mut i = 0usize;
+        while i < RTC_MARGIN_PAYLOAD_WORDS {
+            payload[i] = self.retention_payload_word(i);
+            i += 1;
+        }
+        payload
+    }
+
+    pub fn decode_retention_payload(
+        payload: &[u32; RTC_MARGIN_PAYLOAD_WORDS],
+        expected_policy: RtcPolicy,
+    ) -> Option<Self> {
+        let est = Self::decode_retention_words(|i| payload[i])?;
+        if est.policy != expected_policy {
+            return None;
+        }
+        Some(est)
     }
 }
 
@@ -330,18 +352,41 @@ const fn encode_policy_bits(policy: RtcPolicy) -> u8 {
     cov | (conf << 1)
 }
 
-fn write_epoch(epoch: &Epoch, dst: &mut [u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) {
-    dst[base] = epoch.bins as u32;
-    dst[base + 1] = (epoch.bins >> 32) as u32;
-    dst[base + 2] = u32::from(epoch.count);
-    dst[base + 3] = epoch.sum as u32;
-    dst[base + 4] = epoch.squares as u32;
-    dst[base + 5] = (epoch.squares >> 32) as u32;
+const fn decode_policy_bits(bits: u8) -> Option<RtcPolicy> {
+    if bits > 3 {
+        return None;
+    }
+    let coverage = if (bits & 1) == 0 {
+        Coverage::P99
+    } else {
+        Coverage::P999
+    };
+    let confidence = if (bits & 2) == 0 {
+        Confidence::C95
+    } else {
+        Confidence::C99
+    };
+    Some(RtcPolicy {
+        coverage,
+        confidence,
+    })
 }
 
-fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoch> {
-    let bins = u64::from(src[base]) | (u64::from(src[base + 1]) << 32);
-    let count_word = src[base + 2];
+const fn epoch_word(epoch: &Epoch, offset: usize) -> u32 {
+    match offset {
+        0 => epoch.bins as u32,
+        1 => (epoch.bins >> 32) as u32,
+        2 => epoch.count as u32,
+        3 => epoch.sum as u32,
+        4 => epoch.squares as u32,
+        5 => (epoch.squares >> 32) as u32,
+        _ => 0,
+    }
+}
+
+fn read_epoch_streaming(read_word: &impl Fn(usize) -> u32, base: usize) -> Option<Epoch> {
+    let bins = u64::from(read_word(base)) | (u64::from(read_word(base + 1)) << 32);
+    let count_word = read_word(base + 2);
     if count_word > u32::from(EPOCH) {
         return None;
     }
@@ -355,8 +400,8 @@ fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoc
     if non_overflow_sum > u32::from(count) {
         return None;
     }
-    let sum = src[base + 3] as i32;
-    let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    let sum = read_word(base + 3) as i32;
+    let squares = u64::from(read_word(base + 4)) | (u64::from(read_word(base + 5)) << 32);
     let max_mag = (LAST as u64) * u64::from(WIDTH);
     let max_sum = u64::from(count) * max_mag;
     let max_squares = u64::from(count) * (max_mag * max_mag);

@@ -1,9 +1,14 @@
-//! Sleep-clock discovery, tagged-state RC calibration, and active CPU clock-speed tiers.
+//! Sleep-clock discovery, BLE sleep-clock fallback (`OD-139`), tagged-state RC calibration,
+//! [`RtcClockRetention`] (`RtcStorable`), [`BleIdlePolicy`], and active CPU clock-speed tiers.
 
-use crate::retention::{RetentionError, RtcBlockTag, RtcRetentionSlot, RtcWordStorage};
+use crate::retention::{
+    RetentionError, RtcBlockTag, RtcRetentionSlot, RtcStorable, RtcWordStorage,
+};
 use crate::wake_hooks::{HookSpec, WakePhase, WakeScheduler};
 
+/// Maximum Bluetooth Core Specification sleep clock accuracy (SCA) in ppm.
 pub const MAX_SLEEP_CLOCK_PPM: u16 = 500;
+/// Minimum non-zero sleep clock accuracy (SCA) in ppm.
 pub const MIN_SLEEP_CLOCK_PPM: u16 = 1;
 pub const RC_CAL_HOOK_ID: u8 = 0;
 pub const RTC_CLOCK_PAYLOAD_WORDS: usize = 2;
@@ -11,13 +16,29 @@ pub const RTC_CLOCK_RETENTION_WORDS: usize =
     RtcRetentionSlot::<RTC_CLOCK_PAYLOAD_WORDS>::TOTAL_WORDS;
 const CLOCK_RETENTION_VERSION: u8 = 1;
 const CLOCK_BIT_EXT_XTAL: u32 = 1 << 19;
+const CLOCK_BIT_HF_FALLBACK: u32 = 1 << 18;
 const CLOCK_BIT_HAS_RC_PERIOD: u32 = 1 << 17;
 const CLOCK_PPM_MASK: u32 = 0x03FF;
-const CLOCK_VALID_MASK: u32 = CLOCK_BIT_EXT_XTAL | CLOCK_BIT_HAS_RC_PERIOD | CLOCK_PPM_MASK;
+const CLOCK_VALID_MASK: u32 =
+    CLOCK_BIT_EXT_XTAL | CLOCK_BIT_HF_FALLBACK | CLOCK_BIT_HAS_RC_PERIOD | CLOCK_PPM_MASK;
 
+/// Clamp a raw clock accuracy value into the legal BLE SCA range (`1..=500` ppm).
+/// A zero input is treated as unspecified and fails safe to [`MAX_SLEEP_CLOCK_PPM`].
 #[inline]
 pub const fn clamp_sleep_clock_ppm(ppm: u16) -> u16 {
     if ppm == 0 || ppm > MAX_SLEEP_CLOCK_PPM {
+        MAX_SLEEP_CLOCK_PPM
+    } else {
+        ppm
+    }
+}
+
+/// Normalize a raw RC accuracy value without clamping values above `500 ppm`
+/// (preserving measured RC drift such as `OD-139` `631 ppm` / `3145 ppm`), while
+/// failing safe to [`MAX_SLEEP_CLOCK_PPM`] if `0`.
+#[inline]
+const fn normalize_raw_rc_ppm(ppm: u16) -> u16 {
+    if ppm == 0 {
         MAX_SLEEP_CLOCK_PPM
     } else {
         ppm
@@ -31,13 +52,37 @@ pub enum CpuClockProfile {
     HighMhz = 1,
 }
 
+/// Selected RTC slow / low-frequency system clock source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtcSlowClockChoice {
+    /// External 32.768 kHz crystal (`XTAL32K` / `LFXO`).
+    ExternalXtal32k,
+    /// Internal RC oscillator (`RC_SLOW` / `LFRC`).
+    InternalRc,
+}
+
+/// Selected BLE modem-sleep / low-power clock source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleSleepClockChoice {
+    /// External 32.768 kHz crystal (lowest sleep current, tightest RX window, no RC cal).
+    ExternalXtal32k { accuracy_ppm: u16 },
+    /// Main HF crystal divided down for BLE LP clock (e.g., ESP32 without 32 kHz XTAL,
+    /// or whenever internal RC accuracy exceeds the 500 ppm BLE Core Spec SCA ceiling).
+    MainXtalDivided,
+    /// Internal RC oscillator with periodic calibration (`<= 500 ppm` BLE SCA, e.g. nRF52 LFRC).
+    InternalRc { accuracy_ppm: u16 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowFreqClockDiscovery {
     InternalRcOnly {
+        /// Raw worst-case internal RC accuracy in ppm (not clamped to 500 ppm;
+        /// values `> 500` force BLE onto [`BleSleepClockChoice::MainXtalDivided`]).
         accuracy_ppm: u16,
     },
     ProbeExternalXtal32k {
         xtal_accuracy_ppm: u16,
+        /// Raw fallback internal RC accuracy in ppm (not clamped to 500 ppm).
         rc_accuracy_ppm: u16,
     },
 }
@@ -45,6 +90,9 @@ pub enum LowFreqClockDiscovery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardClocks {
     pub lfclk: LowFreqClockDiscovery,
+    /// True if the SoC prefers dividing its main HF crystal as the BLE low-power clock
+    /// whenever no external 32.768 kHz crystal is active (e.g., ESP32 `BleLpClkConfig::Xtal`).
+    pub hf_xtal_ble_lp_fallback: bool,
 }
 
 impl BoardClocks {
@@ -55,13 +103,35 @@ impl BoardClocks {
                     xtal_accuracy_ppm: xtal_ppm,
                     rc_accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
                 },
+                hf_xtal_ble_lp_fallback: false,
             }
         } else {
             Self {
                 lfclk: LowFreqClockDiscovery::InternalRcOnly {
                     accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
                 },
+                hf_xtal_ble_lp_fallback: false,
             }
+        }
+    }
+
+    /// Return a copy of `self` with `hf_xtal_ble_lp_fallback` set.
+    #[inline]
+    pub const fn with_hf_xtal_fallback(mut self, enabled: bool) -> Self {
+        self.hf_xtal_ble_lp_fallback = enabled;
+        self
+    }
+
+    /// Return the unclamped fallback internal RC accuracy in ppm (defaulting `0` to `500`).
+    #[inline]
+    pub const fn rc_accuracy_ppm(self) -> u16 {
+        match self.lfclk {
+            LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm } => {
+                normalize_raw_rc_ppm(accuracy_ppm)
+            }
+            LowFreqClockDiscovery::ProbeExternalXtal32k {
+                rc_accuracy_ppm, ..
+            } => normalize_raw_rc_ppm(rc_accuracy_ppm),
         }
     }
 }
@@ -76,8 +146,45 @@ pub enum XtalProbeOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepClockPlan {
     pub uses_ext_xtal32k: bool,
+    pub rtc_slow_clock: RtcSlowClockChoice,
+    pub ble_sleep_clock: BleSleepClockChoice,
+    /// Unclamped low-frequency clock accuracy in ppm (e.g., `631` or `3145` for measured RC).
     pub accuracy_ppm: u16,
+    /// Effective BLE sleep clock accuracy in ppm (`1..=500`, per Bluetooth Core Spec SCA).
+    pub ble_sca_ppm: u16,
     pub needs_rc_calibration: bool,
+}
+
+impl SleepClockPlan {
+    /// Returns `true` when the external 32.768 kHz crystal is the active low-frequency clock.
+    #[inline]
+    pub const fn is_external_xtal(self) -> bool {
+        self.uses_ext_xtal32k
+    }
+
+    /// Deterministic fallback plan when an external 32.768 kHz crystal fails at runtime.
+    #[inline]
+    pub const fn fallback_to_internal_rc(
+        self,
+        rc_accuracy_ppm: u16,
+        hf_xtal_ble_lp_fallback: bool,
+    ) -> Self {
+        let raw_rc = normalize_raw_rc_ppm(rc_accuracy_ppm);
+        let sca = clamp_sleep_clock_ppm(raw_rc);
+        let ble_sleep_clock = if hf_xtal_ble_lp_fallback || raw_rc > MAX_SLEEP_CLOCK_PPM {
+            BleSleepClockChoice::MainXtalDivided
+        } else {
+            BleSleepClockChoice::InternalRc { accuracy_ppm: sca }
+        };
+        Self {
+            uses_ext_xtal32k: false,
+            rtc_slow_clock: RtcSlowClockChoice::InternalRc,
+            ble_sleep_clock,
+            accuracy_ppm: raw_rc,
+            ble_sca_ppm: sca,
+            needs_rc_calibration: true,
+        }
+    }
 }
 
 pub const fn plan_sleep_clocks(clocks: BoardClocks, probe: XtalProbeOutcome) -> SleepClockPlan {
@@ -87,26 +194,168 @@ pub const fn plan_sleep_clocks(clocks: BoardClocks, probe: XtalProbeOutcome) -> 
                 xtal_accuracy_ppm, ..
             },
             XtalProbeOutcome::Oscillating,
-        ) => SleepClockPlan {
-            uses_ext_xtal32k: true,
-            accuracy_ppm: clamp_sleep_clock_ppm(xtal_accuracy_ppm),
-            needs_rc_calibration: false,
-        },
-        (
-            LowFreqClockDiscovery::ProbeExternalXtal32k {
-                rc_accuracy_ppm, ..
-            },
-            _,
-        ) => SleepClockPlan {
-            uses_ext_xtal32k: false,
-            accuracy_ppm: clamp_sleep_clock_ppm(rc_accuracy_ppm),
-            needs_rc_calibration: true,
-        },
-        (LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm }, _) => SleepClockPlan {
-            uses_ext_xtal32k: false,
-            accuracy_ppm: clamp_sleep_clock_ppm(accuracy_ppm),
-            needs_rc_calibration: true,
-        },
+        ) => {
+            let sca = clamp_sleep_clock_ppm(xtal_accuracy_ppm);
+            SleepClockPlan {
+                uses_ext_xtal32k: true,
+                rtc_slow_clock: RtcSlowClockChoice::ExternalXtal32k,
+                ble_sleep_clock: BleSleepClockChoice::ExternalXtal32k { accuracy_ppm: sca },
+                accuracy_ppm: sca,
+                ble_sca_ppm: sca,
+                needs_rc_calibration: false,
+            }
+        }
+        (lfclk, _) => {
+            let raw_rc = match lfclk {
+                LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm } => {
+                    normalize_raw_rc_ppm(accuracy_ppm)
+                }
+                LowFreqClockDiscovery::ProbeExternalXtal32k {
+                    rc_accuracy_ppm, ..
+                } => normalize_raw_rc_ppm(rc_accuracy_ppm),
+            };
+            let sca = clamp_sleep_clock_ppm(raw_rc);
+            let ble_sleep_clock = if clocks.hf_xtal_ble_lp_fallback || raw_rc > MAX_SLEEP_CLOCK_PPM
+            {
+                BleSleepClockChoice::MainXtalDivided
+            } else {
+                BleSleepClockChoice::InternalRc { accuracy_ppm: sca }
+            };
+            SleepClockPlan {
+                uses_ext_xtal32k: false,
+                rtc_slow_clock: RtcSlowClockChoice::InternalRc,
+                ble_sleep_clock,
+                accuracy_ppm: raw_rc,
+                ble_sca_ppm: sca,
+                needs_rc_calibration: true,
+            }
+        }
+    }
+}
+
+/// Retained sleep-clock snapshot implementing [`RtcStorable`] (`TAG = CLOCK_PLAN`,
+/// `VERSION = 1`, `PAYLOAD_WORDS = 2`, zero stack scratch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcClockRetention {
+    pub plan: SleepClockPlan,
+    /// Last calibrated Q19 RC slow-clock period (`Some` only when `plan` uses `InternalRc`).
+    pub last_rc_period_q19: Option<u32>,
+}
+
+impl RtcClockRetention {
+    /// Construct a retention snapshot, scrubbing any RC period when running on `ExternalXtal32k`
+    /// or if `period == 0`.
+    pub const fn new(plan: SleepClockPlan, last_rc_period_q19: Option<u32>) -> Self {
+        let period = match (plan.uses_ext_xtal32k, last_rc_period_q19) {
+            (false, Some(p)) if p != 0 => Some(p),
+            _ => None,
+        };
+        Self {
+            plan,
+            last_rc_period_q19: period,
+        }
+    }
+
+    /// Encode `plan` and `last_rc_period_q19` into the 2-word RTC payload.
+    pub const fn encode_payload(
+        plan: SleepClockPlan,
+        last_rc_period_q19: Option<u32>,
+    ) -> [u32; RTC_CLOCK_PAYLOAD_WORDS] {
+        let ext_xtal = plan.uses_ext_xtal32k;
+        let hf_fallback = matches!(plan.ble_sleep_clock, BleSleepClockChoice::MainXtalDivided);
+        let (has_period, period_word) = match (ext_xtal, last_rc_period_q19) {
+            (false, Some(p)) if p != 0 => (true, p),
+            _ => (false, 0),
+        };
+        let sca = clamp_sleep_clock_ppm(plan.ble_sca_ppm) as u32;
+        let w0 = if ext_xtal { CLOCK_BIT_EXT_XTAL } else { 0 }
+            | if hf_fallback {
+                CLOCK_BIT_HF_FALLBACK
+            } else {
+                0
+            }
+            | if has_period {
+                CLOCK_BIT_HAS_RC_PERIOD
+            } else {
+                0
+            }
+            | (sca & CLOCK_PPM_MASK);
+        [w0, period_word]
+    }
+
+    /// Decode and validate the 2-word RTC payload.
+    pub const fn decode_payload(w0: u32, period_word: u32) -> Result<Self, RetentionError> {
+        if (w0 & !CLOCK_VALID_MASK) != 0 {
+            return Err(RetentionError::InvalidPayload);
+        }
+        let sca_raw = (w0 & CLOCK_PPM_MASK) as u16;
+        if sca_raw < MIN_SLEEP_CLOCK_PPM || sca_raw > MAX_SLEEP_CLOCK_PPM {
+            return Err(RetentionError::InvalidPayload);
+        }
+        let ext_xtal = (w0 & CLOCK_BIT_EXT_XTAL) != 0;
+        let hf_fallback = (w0 & CLOCK_BIT_HF_FALLBACK) != 0;
+        let has_period = (w0 & CLOCK_BIT_HAS_RC_PERIOD) != 0;
+
+        if ext_xtal {
+            if hf_fallback || has_period || period_word != 0 {
+                return Err(RetentionError::InvalidPayload);
+            }
+            Ok(Self {
+                plan: SleepClockPlan {
+                    uses_ext_xtal32k: true,
+                    rtc_slow_clock: RtcSlowClockChoice::ExternalXtal32k,
+                    ble_sleep_clock: BleSleepClockChoice::ExternalXtal32k {
+                        accuracy_ppm: sca_raw,
+                    },
+                    accuracy_ppm: sca_raw,
+                    ble_sca_ppm: sca_raw,
+                    needs_rc_calibration: false,
+                },
+                last_rc_period_q19: None,
+            })
+        } else {
+            if (has_period && period_word == 0) || (!has_period && period_word != 0) {
+                return Err(RetentionError::InvalidPayload);
+            }
+            let ble_sleep_clock = if hf_fallback {
+                BleSleepClockChoice::MainXtalDivided
+            } else {
+                BleSleepClockChoice::InternalRc {
+                    accuracy_ppm: sca_raw,
+                }
+            };
+            Ok(Self {
+                plan: SleepClockPlan {
+                    uses_ext_xtal32k: false,
+                    rtc_slow_clock: RtcSlowClockChoice::InternalRc,
+                    ble_sleep_clock,
+                    accuracy_ppm: sca_raw,
+                    ble_sca_ppm: sca_raw,
+                    needs_rc_calibration: true,
+                },
+                last_rc_period_q19: if has_period { Some(period_word) } else { None },
+            })
+        }
+    }
+}
+
+impl RtcStorable for RtcClockRetention {
+    const TAG: RtcBlockTag = RtcBlockTag::CLOCK_PLAN;
+    const VERSION: u8 = CLOCK_RETENTION_VERSION;
+    const PAYLOAD_WORDS: usize = RTC_CLOCK_PAYLOAD_WORDS;
+
+    #[inline]
+    fn payload_word(&self, idx: usize) -> u32 {
+        let payload = Self::encode_payload(self.plan, self.last_rc_period_q19);
+        match idx {
+            0 => payload[0],
+            1 => payload[1],
+            _ => 0,
+        }
+    }
+
+    fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+        Self::decode_payload(read_word(0), read_word(1))
     }
 }
 
@@ -117,6 +366,7 @@ pub enum SleepClockState {
     },
     InternalRc {
         accuracy_ppm: u16,
+        ble_uses_main_xtal: bool,
         last_cal_period_q19: Option<u32>,
         cal_runs: u32,
     },
@@ -126,14 +376,83 @@ impl SleepClockState {
     pub const fn from_plan(plan: SleepClockPlan) -> Self {
         if plan.uses_ext_xtal32k {
             Self::Xtal32k {
-                accuracy_ppm: clamp_sleep_clock_ppm(plan.accuracy_ppm),
+                accuracy_ppm: clamp_sleep_clock_ppm(plan.ble_sca_ppm),
             }
         } else {
             Self::InternalRc {
-                accuracy_ppm: clamp_sleep_clock_ppm(plan.accuracy_ppm),
+                accuracy_ppm: normalize_raw_rc_ppm(plan.accuracy_ppm),
+                ble_uses_main_xtal: matches!(
+                    plan.ble_sleep_clock,
+                    BleSleepClockChoice::MainXtalDivided
+                ),
                 last_cal_period_q19: None,
                 cal_runs: 0,
             }
+        }
+    }
+
+    pub const fn plan(&self) -> SleepClockPlan {
+        match *self {
+            Self::Xtal32k { accuracy_ppm } => {
+                let sca = clamp_sleep_clock_ppm(accuracy_ppm);
+                SleepClockPlan {
+                    uses_ext_xtal32k: true,
+                    rtc_slow_clock: RtcSlowClockChoice::ExternalXtal32k,
+                    ble_sleep_clock: BleSleepClockChoice::ExternalXtal32k { accuracy_ppm: sca },
+                    accuracy_ppm: sca,
+                    ble_sca_ppm: sca,
+                    needs_rc_calibration: false,
+                }
+            }
+            Self::InternalRc {
+                accuracy_ppm,
+                ble_uses_main_xtal,
+                ..
+            } => {
+                let raw_rc = normalize_raw_rc_ppm(accuracy_ppm);
+                let sca = clamp_sleep_clock_ppm(raw_rc);
+                let ble_sleep_clock = if ble_uses_main_xtal || raw_rc > MAX_SLEEP_CLOCK_PPM {
+                    BleSleepClockChoice::MainXtalDivided
+                } else {
+                    BleSleepClockChoice::InternalRc { accuracy_ppm: sca }
+                };
+                SleepClockPlan {
+                    uses_ext_xtal32k: false,
+                    rtc_slow_clock: RtcSlowClockChoice::InternalRc,
+                    ble_sleep_clock,
+                    accuracy_ppm: raw_rc,
+                    ble_sca_ppm: sca,
+                    needs_rc_calibration: true,
+                }
+            }
+        }
+    }
+
+    pub const fn to_retention(&self) -> RtcClockRetention {
+        let last_period = match *self {
+            Self::Xtal32k { .. } => None,
+            Self::InternalRc {
+                last_cal_period_q19,
+                ..
+            } => last_cal_period_q19,
+        };
+        RtcClockRetention::new(self.plan(), last_period)
+    }
+
+    pub const fn from_retention(ret: RtcClockRetention) -> Self {
+        match ret.plan.rtc_slow_clock {
+            RtcSlowClockChoice::ExternalXtal32k => Self::Xtal32k {
+                accuracy_ppm: ret.plan.ble_sca_ppm,
+            },
+            RtcSlowClockChoice::InternalRc => Self::InternalRc {
+                accuracy_ppm: ret.plan.accuracy_ppm,
+                ble_uses_main_xtal: matches!(
+                    ret.plan.ble_sleep_clock,
+                    BleSleepClockChoice::MainXtalDivided
+                ),
+                last_cal_period_q19: ret.last_rc_period_q19,
+                cal_runs: 0,
+            },
         }
     }
 
@@ -186,23 +505,8 @@ impl SleepClockState {
     }
 
     pub const fn encode_retention_payload(&self) -> [u32; RTC_CLOCK_PAYLOAD_WORDS] {
-        match *self {
-            Self::Xtal32k { accuracy_ppm } => {
-                let ppm = clamp_sleep_clock_ppm(accuracy_ppm) as u32;
-                [CLOCK_BIT_EXT_XTAL | (ppm & CLOCK_PPM_MASK), 0u32]
-            }
-            Self::InternalRc {
-                accuracy_ppm,
-                last_cal_period_q19,
-                ..
-            } => {
-                let ppm = clamp_sleep_clock_ppm(accuracy_ppm) as u32;
-                match last_cal_period_q19 {
-                    Some(p) if p != 0 => [CLOCK_BIT_HAS_RC_PERIOD | (ppm & CLOCK_PPM_MASK), p],
-                    _ => [ppm & CLOCK_PPM_MASK, 0u32],
-                }
-            }
-        }
+        let ret = self.to_retention();
+        RtcClockRetention::encode_payload(ret.plan, ret.last_rc_period_q19)
     }
 
     pub fn save_to_storage<S: RtcWordStorage<RTC_CLOCK_RETENTION_WORDS>>(
@@ -212,7 +516,7 @@ impl SleepClockState {
         let payload = self.encode_retention_payload();
         RtcRetentionSlot::<RTC_CLOCK_PAYLOAD_WORDS>::save_to(
             storage,
-            RtcBlockTag::ClockPlan,
+            RtcBlockTag::CLOCK_PLAN,
             CLOCK_RETENTION_VERSION,
             &payload,
         )
@@ -228,40 +532,127 @@ impl SleepClockState {
     pub const fn restore_retention(words: &[u32]) -> Result<Self, RetentionError> {
         let payload = match RtcRetentionSlot::<RTC_CLOCK_PAYLOAD_WORDS>::validate(
             words,
-            RtcBlockTag::ClockPlan,
+            RtcBlockTag::CLOCK_PLAN,
             CLOCK_RETENTION_VERSION,
         ) {
             Ok(p) => p,
             Err(e) => return Err(e),
         };
-        let flags = payload[0];
-        let period = payload[1];
-        if (flags & !CLOCK_VALID_MASK) != 0 {
-            return Err(RetentionError::InvalidPayload);
+        match RtcClockRetention::decode_payload(payload[0], payload[1]) {
+            Ok(ret) => Ok(Self::from_retention(ret)),
+            Err(e) => Err(e),
         }
-        let raw_ppm = (flags & CLOCK_PPM_MASK) as u16;
-        if raw_ppm < MIN_SLEEP_CLOCK_PPM || raw_ppm > MAX_SLEEP_CLOCK_PPM {
-            return Err(RetentionError::InvalidPayload);
-        }
-        let ext_xtal = (flags & CLOCK_BIT_EXT_XTAL) != 0;
-        let has_period = (flags & CLOCK_BIT_HAS_RC_PERIOD) != 0;
+    }
+}
 
-        if ext_xtal {
-            if has_period || period != 0 {
-                return Err(RetentionError::InvalidPayload);
+/// BLE connection idle policy derived from the active [`BleSleepClockChoice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleIdlePolicy {
+    /// Stay connected across idle sleep (e.g., nRF5x or XTAL32K boards in WarmSleep).
+    StayConnected,
+    /// Disconnect BLE after `idle_timeout_ms` of inactivity so RC-only boards using
+    /// `MainXtalDivided` (`~3.7–3.9 mA`) can drop out of BLE modem-sleep.
+    DisconnectAfterIdle { idle_timeout_ms: u32 },
+}
+
+impl BleIdlePolicy {
+    /// Derive the recommended [`BleIdlePolicy`] for a [`BleSleepClockChoice`].
+    #[inline]
+    pub const fn for_ble_clock(clock: BleSleepClockChoice, idle_timeout_ms: u32) -> Self {
+        match clock {
+            BleSleepClockChoice::MainXtalDivided => Self::DisconnectAfterIdle { idle_timeout_ms },
+            BleSleepClockChoice::ExternalXtal32k { .. }
+            | BleSleepClockChoice::InternalRc { .. } => Self::StayConnected,
+        }
+    }
+}
+
+/// Action returned by [`BleCompanionController::evaluate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleIdleAction {
+    None,
+    Disconnect,
+}
+
+/// Pure, zero-allocation BLE companion idle-disconnect evaluator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BleCompanionController {
+    policy: BleIdlePolicy,
+    connected: bool,
+    last_activity_ms: u64,
+}
+
+impl BleCompanionController {
+    /// Create a disconnected controller enforcing `policy`.
+    pub const fn new(policy: BleIdlePolicy) -> Self {
+        Self {
+            policy,
+            connected: false,
+            last_activity_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn policy(&self) -> BleIdlePolicy {
+        self.policy
+    }
+
+    #[inline]
+    pub const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Record a new BLE connection at `now_ms`.
+    pub fn on_connect(&mut self, now_ms: u64) {
+        self.connected = true;
+        self.last_activity_ms = now_ms;
+    }
+
+    /// Refresh the last-activity timestamp when connected.
+    pub fn on_activity(&mut self, now_ms: u64) {
+        if self.connected {
+            self.last_activity_ms = now_ms;
+        }
+    }
+
+    /// Record BLE disconnection.
+    pub fn on_disconnect(&mut self) {
+        self.connected = false;
+    }
+
+    /// Evaluate whether the BLE link should be disconnected at `now_ms`.
+    pub const fn evaluate(&self, now_ms: u64) -> BleIdleAction {
+        if !self.connected {
+            return BleIdleAction::None;
+        }
+        match self.policy {
+            BleIdlePolicy::StayConnected => BleIdleAction::None,
+            BleIdlePolicy::DisconnectAfterIdle { idle_timeout_ms } => {
+                if idle_timeout_ms > 0
+                    && now_ms.saturating_sub(self.last_activity_ms) >= idle_timeout_ms as u64
+                {
+                    BleIdleAction::Disconnect
+                } else {
+                    BleIdleAction::None
+                }
             }
-            Ok(Self::Xtal32k {
-                accuracy_ppm: raw_ppm,
-            })
-        } else {
-            if (has_period && period == 0) || (!has_period && period != 0) {
-                return Err(RetentionError::InvalidPayload);
+        }
+    }
+
+    /// Remaining milliseconds until idle disconnect, or `None` when disconnected or `StayConnected`.
+    pub const fn time_until_disconnect_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.connected {
+            return None;
+        }
+        match self.policy {
+            BleIdlePolicy::StayConnected => None,
+            BleIdlePolicy::DisconnectAfterIdle { idle_timeout_ms } => {
+                if idle_timeout_ms == 0 {
+                    return None;
+                }
+                let elapsed = now_ms.saturating_sub(self.last_activity_ms);
+                Some((idle_timeout_ms as u64).saturating_sub(elapsed))
             }
-            Ok(Self::InternalRc {
-                accuracy_ppm: raw_ppm,
-                last_cal_period_q19: if has_period { Some(period) } else { None },
-                cal_runs: 0,
-            })
         }
     }
 }

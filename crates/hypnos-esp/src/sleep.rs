@@ -25,6 +25,40 @@ use esp_rtos::sleep::DeepSleep;
 /// Highest valid ESP32-C3 GPIO number (`GPIO0..=GPIO21`).
 pub const ESP32C3_MAX_PIN: u8 = 21;
 
+/// Highest valid ESP32-C3 deep-sleep wakeup GPIO (`GPIO0..=GPIO5` have a low-power path).
+pub const ESP32C3_MAX_DEEP_SLEEP_WAKE_PIN: u8 = 5;
+
+/// Highest valid ESP32-S3 GPIO number (`GPIO0..=GPIO48`).
+pub const ESP32S3_MAX_PIN: u8 = 48;
+
+/// Highest valid ESP32-S3 RTC GPIO number (`GPIO0..=GPIO21`, capable of deep-sleep wake).
+pub const ESP32S3_MAX_RTC_GPIO_PIN: u8 = 21;
+
+/// Highest valid GPIO number for the active ESP32 target feature (`21` on C3, `48` on S3).
+#[cfg(feature = "esp32s3")]
+pub const ESP_MAX_PIN: u8 = ESP32S3_MAX_PIN;
+
+/// Highest valid GPIO number for the active ESP32 target feature (`21` on C3, `48` on S3).
+#[cfg(not(feature = "esp32s3"))]
+pub const ESP_MAX_PIN: u8 = ESP32C3_MAX_PIN;
+
+/// Highest valid deep-sleep wake GPIO for the active target (`5` on C3, `21` on S3).
+#[cfg(feature = "esp32s3")]
+pub const ESP_MAX_RTC_GPIO_PIN: u8 = ESP32S3_MAX_RTC_GPIO_PIN;
+
+/// Highest valid deep-sleep wake GPIO for the active target (`5` on C3, `21` on S3).
+#[cfg(not(feature = "esp32s3"))]
+pub const ESP_MAX_RTC_GPIO_PIN: u8 = ESP32C3_MAX_DEEP_SLEEP_WAKE_PIN;
+
+/// Error returned when deep-sleep entry is refused to prevent an un-wakeable brick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EspDeepSleepError {
+    /// Neither a non-zero `sleep_ms` timer nor an actually-armed low-power `wake_btn`
+    /// wakeup source succeeded (e.g., `wake_btn` was `None` or on a pad without an LP
+    /// wakeup path such as `GPIO6..=21` on ESP32-C3).
+    UnwakeableDeepSleep,
+}
+
 /// Convert hardware-agnostic [`InputPull`] to `esp_hal::gpio::Pull`.
 pub const fn to_esp_pull(pull: InputPull) -> Pull {
     match pull {
@@ -82,9 +116,30 @@ pub fn start_rtos_with_auto_light_sleep(
     (sleep.deep_sleep, cpu_pd)
 }
 
-/// Enable or release hardware pad-hold for any ESP32-C3 GPIO (`0..=21`) across deep sleep.
+/// Enable or release hardware pad-hold for any GPIO (`0..=21` on C3, `0..=48` on S3)
+/// across deep sleep.
 pub fn set_pin_pad_hold(pin: u8, enable: bool) {
     let lpwr = LPWR::regs();
+    #[cfg(feature = "esp32s3")]
+    {
+        if pin <= ESP32S3_MAX_RTC_GPIO_PIN {
+            let mask = 1u32 << pin;
+            // SAFETY: `pin <= 21` addresses only that RTC pad's hold bit in `LPWR.pad_hold`.
+            lpwr.pad_hold().modify(|r, w| unsafe {
+                let bits = r.bits();
+                w.bits(if enable { bits | mask } else { bits & !mask })
+            });
+        } else if pin <= ESP32S3_MAX_PIN {
+            let mask = 1u32 << (pin - ESP32S3_MAX_RTC_GPIO_PIN);
+            // SAFETY: `pin in 22..=48` maps to bit `1..=27` in `LPWR.dig_pad_hold`.
+            lpwr.dig_pad_hold().modify(|r, w| unsafe {
+                let bits = r.dig_pad_hold().bits();
+                w.dig_pad_hold()
+                    .bits(if enable { bits | mask } else { bits & !mask })
+            });
+        }
+    }
+    #[cfg(not(feature = "esp32s3"))]
     match pin {
         0 => {
             lpwr.pad_hold()
@@ -123,9 +178,9 @@ pub fn set_pin_pad_hold(pin: u8, enable: bool) {
     }
 }
 
-/// Enable or disable the `IO_MUX` input buffer (`fun_ie`) on an ESP32-C3 GPIO.
+/// Enable or disable the `IO_MUX` input buffer (`fun_ie`) on an ESP32 GPIO.
 pub fn set_pin_input_enable(pin: u8, enable: bool) {
-    if pin > ESP32C3_MAX_PIN {
+    if pin > ESP_MAX_PIN {
         return;
     }
     esp_hal::peripherals::IO_MUX::regs()
@@ -133,14 +188,18 @@ pub fn set_pin_input_enable(pin: u8, enable: bool) {
         .modify(|_, w| w.fun_ie().bit(enable));
 }
 
-/// Route a GPIO away from peripheral muxing to simple push-pull GPIO output (`0x80`).
+/// Route a GPIO away from peripheral muxing to simple push-pull GPIO output (`0x80` on C3, `0x100` on S3).
 pub fn detach_pin_to_gpio_output(pin: u8) {
+    #[cfg(feature = "esp32s3")]
+    const GPIO_SIMPLE_OUT_SEL: u16 = 0x100;
+    #[cfg(not(feature = "esp32s3"))]
     const GPIO_SIMPLE_OUT_SEL: u8 = 0x80;
     const IOMUX_MCU_SEL_GPIO: u8 = 1;
-    if pin > ESP32C3_MAX_PIN {
+    if pin > ESP_MAX_PIN {
         return;
     }
-    // SAFETY: `GPIO_SIMPLE_OUT_SEL = 0x80` and `IOMUX_MCU_SEL_GPIO = 1` are documented ESP32-C3 constants.
+    // SAFETY: `GPIO_SIMPLE_OUT_SEL` (`0x80` C3 / `0x100` S3) and `IOMUX_MCU_SEL_GPIO = 1`
+    // are documented ESP32 simple-GPIO output matrix constants.
     GPIO::regs()
         .func_out_sel_cfg(pin as usize)
         .write(|w| unsafe { w.out_sel().bits(GPIO_SIMPLE_OUT_SEL) });
@@ -153,16 +212,29 @@ pub fn detach_pin_to_gpio_output(pin: u8) {
         });
 }
 
-/// Drive an ESP32-C3 GPIO (`0..=21`) as a push-pull output at `high`, releasing pad-hold
+/// Drive an ESP32 GPIO (`0..=ESP_MAX_PIN`) as a push-pull output at `high`, releasing pad-hold
 /// and detaching non-GPIO reset muxes (e.g., JTAG `GPIO4..=7`).
 pub fn drive_pin_level(pin: u8, high: bool) {
-    if pin > ESP32C3_MAX_PIN {
+    if pin > ESP_MAX_PIN {
         return;
     }
     set_pin_pad_hold(pin, false);
-    let mask = 1u32 << pin;
     let gpio = GPIO::regs();
-    // SAFETY: `pin <= 21` so `1u32 << pin` addresses only that single GPIO bit.
+    #[cfg(feature = "esp32s3")]
+    if pin >= 32 {
+        let mask = 1u32 << (pin - 32);
+        // SAFETY: `pin in 32..=48` so `1u32 << (pin - 32)` addresses only that single GPIO bit.
+        if high {
+            gpio.out1_w1ts().write(|w| unsafe { w.bits(mask) });
+        } else {
+            gpio.out1_w1tc().write(|w| unsafe { w.bits(mask) });
+        }
+        detach_pin_to_gpio_output(pin);
+        gpio.enable1_w1ts().write(|w| unsafe { w.bits(mask) });
+        return;
+    }
+    let mask = 1u32 << pin;
+    // SAFETY: `pin < 32` so `1u32 << pin` addresses only that single GPIO bit.
     if high {
         gpio.out_w1ts().write(|w| unsafe { w.bits(mask) });
     } else {
@@ -219,57 +291,69 @@ pub fn apply_charger_enable(cfg: ChargerConfig) {
 /// Sample the config-resolved charger status pin on demand.
 pub fn read_charge_state(cfg: ChargerConfig, usb_powered: bool) -> Option<bool> {
     let st = cfg.state?;
-    if st.pin > ESP32C3_MAX_PIN {
+    if st.pin > ESP_MAX_PIN {
         return None;
     }
     if !usb_powered {
         return Some(false);
     }
+    #[cfg(feature = "esp32s3")]
+    let high = if st.pin >= 32 {
+        (GPIO::regs().in1().read().bits() & (1u32 << (st.pin - 32))) != 0
+    } else {
+        (GPIO::regs().in_().read().bits() & (1u32 << st.pin)) != 0
+    };
+    #[cfg(not(feature = "esp32s3"))]
     let high = (GPIO::regs().in_().read().bits() & (1u32 << st.pin)) != 0;
     Some(if st.active_low { !high } else { high })
 }
 
-/// One-shot, zero-ongoing-power register probe checking ESP32-C3 idle leakage indicators.
+/// One-shot, zero-ongoing-power register probe checking ESP32 idle leakage indicators.
 ///
 /// `raw_detail` bit layout:
-/// - `bit 0`: `spi_sck` still routed to peripheral mux (not GPIO `0x80`) with switched rail off
-/// - `bit 1`: `spi_mosi` still routed to peripheral mux (not GPIO `0x80`) with switched rail off
+/// - `bit 0`: `spi_sck` still routed to peripheral mux (not simple GPIO) with switched rail off
+/// - `bit 1`: `spi_mosi` still routed to peripheral mux (not simple GPIO) with switched rail off
 /// - `bit 2`: `spi_busy` `IO_MUX.fun_ie` left enabled with switched rail off
-/// - `bit 3`: `APB_SARADC.tsens_ctrl.pu` left powered on continuously
+/// - `bit 3`: internal TSENS left powered on continuously
 pub fn audit_idle_peripherals(
     spi_sck: u8,
     spi_mosi: u8,
     spi_busy: u8,
     switched_rail: bool,
 ) -> IdleAuditReport {
+    #[cfg(feature = "esp32s3")]
+    const SIMPLE_OUT: u16 = 0x100;
+    #[cfg(not(feature = "esp32s3"))]
+    const SIMPLE_OUT: u8 = 0x80;
+
     let mut leaks = IdleLeakFlags::NONE;
     let mut raw_detail = 0u32;
 
     if switched_rail {
         let gpio = GPIO::regs();
-        if spi_sck <= ESP32C3_MAX_PIN
+        if spi_sck <= ESP_MAX_PIN
             && gpio
                 .func_out_sel_cfg(usize::from(spi_sck))
                 .read()
                 .out_sel()
                 .bits()
-                != 0x80
+                != SIMPLE_OUT
         {
             raw_detail |= 1 << 0;
             leaks.set(IdleLeakFlags::SPIM);
         }
-        if spi_mosi <= ESP32C3_MAX_PIN
+        if spi_mosi <= ESP_MAX_PIN
             && gpio
                 .func_out_sel_cfg(usize::from(spi_mosi))
                 .read()
                 .out_sel()
                 .bits()
-                != 0x80
+                != SIMPLE_OUT
         {
             raw_detail |= 1 << 1;
             leaks.set(IdleLeakFlags::SPIM);
         }
-        if spi_busy <= ESP32C3_MAX_PIN
+        if spi_busy <= ESP_MAX_PIN
             && esp_hal::peripherals::IO_MUX::regs()
                 .gpio(usize::from(spi_busy))
                 .read()
@@ -281,12 +365,19 @@ pub fn audit_idle_peripherals(
         }
     }
 
-    if esp_hal::peripherals::APB_SARADC::regs()
+    #[cfg(feature = "esp32s3")]
+    let tsens_on = esp_hal::peripherals::SENS::regs()
+        .sar_tsens_ctrl()
+        .read()
+        .sar_tsens_power_up()
+        .bit_is_set();
+    #[cfg(not(feature = "esp32s3"))]
+    let tsens_on = esp_hal::peripherals::APB_SARADC::regs()
         .tsens_ctrl()
         .read()
         .pu()
-        .bit_is_set()
-    {
+        .bit_is_set();
+    if tsens_on {
         raw_detail |= 1 << 3;
         leaks.set(IdleLeakFlags::TSENS);
     }
@@ -351,7 +442,15 @@ pub fn power_off_latch<'d>(
 }
 
 /// Hold `latch`, `sd_cs`, `plan.sleep_holds()`, and `extra_hold_pins` across deep sleep,
-/// keeping `RTC_FAST` powered (`rtc_fastmem_pd_en = false`), and enter timed deep sleep.
+/// keeping `RTC_FAST` powered (`rtc_fastmem_pd_en = false`), and enter timed deep sleep
+/// with sub-second `sleep_ms: Option<u64>` precision.
+///
+/// Arms and verifies `wake_btn` (low-power wakeup path) **before** mutating any rail,
+/// sleep-hold, latch, or SD-CS pin or consuming `deep_sleep`. Fails closed with
+/// `Err(EspDeepSleepError::UnwakeableDeepSleep)` if `sleep_ms` is `None` (or `Some(0)`)
+/// and `wake_btn` could not be armed as a deep-sleep wakeup source (note: `plan.wake_inputs`
+/// and `plan.has_analog_wake` are not armed by this function and therefore do not satisfy
+/// the wakeability gate).
 #[cfg(feature = "rtos")]
 pub fn enter_timed_deep_sleep<'d>(
     mut latch: Option<Output<'d>>,
@@ -360,8 +459,21 @@ pub fn enter_timed_deep_sleep<'d>(
     plan: &SleepPinPlan,
     extra_hold_pins: &[u8],
     deep_sleep: DeepSleep,
-    sleep_secs: u16,
-) -> ! {
+    sleep_ms: Option<u64>,
+) -> Result<core::convert::Infallible, EspDeepSleepError> {
+    let timer_ms = sleep_ms.filter(|&ms| ms > 0);
+    let external_wake_armed = if let Some(wake_btn) = wake_btn.as_mut() {
+        wake_btn.listen(Event::LowLevel);
+        wake_btn
+            .apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
+            .is_ok()
+    } else {
+        false
+    };
+    if timer_ms.is_none() && !external_wake_armed {
+        return Err(EspDeepSleepError::UnwakeableDeepSleep);
+    }
+
     if let Some(rail) = plan.power_rail {
         drive_pin_level(rail.pin, rail.active_low);
         set_pin_pad_hold(rail.pin, true);
@@ -379,17 +491,12 @@ pub fn enter_timed_deep_sleep<'d>(
         set_pin_pad_hold(pin, true);
     }
 
-    if let Some(wake_btn) = wake_btn.as_mut() {
-        wake_btn.listen(Event::LowLevel);
-        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
-    }
-
     // SAFETY: `DeepSleep` owns `LPWR<'static>`; consuming it immediately before
     // `lpwr.sleep_deep(...)` (`-> !`) does not alias any concurrent `LowPower` user.
     let _ = deep_sleep;
     let mut lpwr = LowPower::new(unsafe { LPWR::steal() });
-    if sleep_secs > 0 {
-        let deadline = Instant::now() + Duration::from_secs(u64::from(sleep_secs));
+    if let Some(ms) = timer_ms {
+        let deadline = Instant::now() + Duration::from_millis(ms);
         lpwr.set_wakeup_deadline(deadline);
     }
     let mut sleep_cfg = RtcSleepConfig::deep();

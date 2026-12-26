@@ -25,3 +25,5 @@ embedded-storage-async = "0.4"
 hypnos = { path = "../hypnos", default-features = false }
 miser = { path = "../miser", default-features = false }
 nrf-mpsl = { version = "=0.4.0", default-features = false, optional = true }
+
+[workspace]

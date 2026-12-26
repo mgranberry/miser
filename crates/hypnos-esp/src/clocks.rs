@@ -126,24 +126,33 @@ pub fn detect_clock_tree_xtal32k(
     detect_clock_tree_xtal32k_raw(probe_timeout_ms, hf_xtal_ble_lp_fallback)
 }
 
-/// Switch the CPU divider (`80 MHz` vs `160 MHz`) while keeping the 480 MHz PLL and 80 MHz APB live.
+/// Switch the CPU divider (`80 MHz` vs `160 MHz` on C3; `80 MHz` vs `240 MHz` on S3)
+/// while keeping the 480 MHz PLL and 80 MHz APB live.
 pub fn set_awake_cpu_fast(fast: bool) {
     use esp_hal::clock::ll::{
         configure_cpu_pll_div_out, cpu_pll_div_out_config, CpuPllDivOutConfig,
     };
-    let divider = if fast {
-        CpuPllDivOutConfig::_160
+    #[cfg(feature = "esp32s3")]
+    let (divider, period_sel, freq_mhz) = if fast {
+        (CpuPllDivOutConfig::_240, 2u8, 240u32)
     } else {
-        CpuPllDivOutConfig::_80
+        (CpuPllDivOutConfig::_80, 0u8, 80u32)
+    };
+    #[cfg(not(feature = "esp32s3"))]
+    let (divider, period_sel, freq_mhz) = if fast {
+        (CpuPllDivOutConfig::_160, 1u8, 160u32)
+    } else {
+        (CpuPllDivOutConfig::_80, 0u8, 80u32)
     };
     ClockTree::with(|clocks| {
         if cpu_pll_div_out_config(clocks) != Some(divider) {
-            // SAFETY: `0` = 80 MHz, `1` = 160 MHz on ESP32-C3 with 480 MHz PLL running.
+            // SAFETY: `period_sel` (`0` = 80 MHz, `1` = 160 MHz on C3, `2` = 240 MHz on S3)
+            // is a valid `SYSTEM.cpu_per_conf.cpuperiod_sel` encoding with 480 MHz PLL live.
             esp_hal::peripherals::SYSTEM::regs()
                 .cpu_per_conf()
-                .modify(|_, w| unsafe { w.cpuperiod_sel().bits(u8::from(fast)) });
+                .modify(|_, w| unsafe { w.cpuperiod_sel().bits(period_sel) });
             configure_cpu_pll_div_out(clocks, divider);
-            esp_rom_sys::rom::ets_update_cpu_frequency_rom(if fast { 160 } else { 80 });
+            esp_rom_sys::rom::ets_update_cpu_frequency_rom(freq_mhz);
         }
     });
 }

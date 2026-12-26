@@ -15,6 +15,18 @@ pub enum InputPull {
     Down,
 }
 
+/// Classifies whether a digital wake input remains live when subsystems are powered off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakePinKind {
+    /// Unconditional external wake source (user button, VBUS detect, PMU / RTC IRQ,
+    /// always-on sensor IRQ) that can wake the MCU even when radio/display rails are off.
+    #[default]
+    UnconditionalExternal,
+    /// Wake pin driven by a powered subsystem (e.g., LoRa `DIO1`, EPD `BUSY`) that
+    /// can only fire while that autonomous subsystem remains powered during sleep.
+    PoweredSubsystem,
+}
+
 /// Validated, conflict-free logical digital input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedDigitalInput {
@@ -28,6 +40,46 @@ pub struct ResolvedDigitalInput {
     pub inverted: bool,
     /// When `true`, this input may wake the device from deep sleep / System OFF.
     pub wake_enabled: bool,
+    /// Distinguishes unconditional external wake pins from powered-subsystem wake pins.
+    pub wake_kind: WakePinKind,
+}
+
+impl ResolvedDigitalInput {
+    /// Construct an unconditional external digital input (e.g., button, VBUS, PMU IRQ).
+    pub const fn unconditional(
+        id: u8,
+        pin: u8,
+        pull: InputPull,
+        inverted: bool,
+        wake_enabled: bool,
+    ) -> Self {
+        Self {
+            id,
+            pin,
+            pull,
+            inverted,
+            wake_enabled,
+            wake_kind: WakePinKind::UnconditionalExternal,
+        }
+    }
+
+    /// Construct a powered-subsystem digital wake input (e.g., LoRa `DIO1`, EPD `BUSY`).
+    pub const fn powered_subsystem(
+        id: u8,
+        pin: u8,
+        pull: InputPull,
+        inverted: bool,
+        wake_enabled: bool,
+    ) -> Self {
+        Self {
+            id,
+            pin,
+            pull,
+            inverted,
+            wake_enabled,
+            wake_kind: WakePinKind::PoweredSubsystem,
+        }
+    }
 }
 
 /// Validated deep-sleep hold pin.
@@ -243,16 +295,124 @@ impl SleepPinPlan {
         self.has_enabled_digital_wake_up_to(u8::MAX)
     }
 
-    /// Returns `true` when at least one valid digital (`pin <= max_pin`, `wake_enabled`) or
+    /// Returns `true` when at least one `wake_inputs` slot within `0..wake_input_count`
+    /// is an unconditional external wake source (`pin <= max_pin`, `wake_enabled == true`,
+    /// `WakePinKind::UnconditionalExternal`), or when `has_analog_wake` is `true`.
+    pub const fn has_unconditional_external_wake_up_to(&self, max_pin: u8) -> bool {
+        if self.has_analog_wake {
+            return true;
+        }
+        let len = if self.wake_input_count < MAX_DIGITAL_INPUTS {
+            self.wake_input_count
+        } else {
+            MAX_DIGITAL_INPUTS
+        };
+        let mut i = 0usize;
+        while i < len {
+            if let Some(input) = self.wake_inputs[i] {
+                if input.wake_enabled
+                    && input.pin <= max_pin
+                    && matches!(input.wake_kind, WakePinKind::UnconditionalExternal)
+                {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Returns `true` when at least one unconditional external digital or analog wake source is present.
+    #[inline]
+    pub const fn has_unconditional_external_wake(&self) -> bool {
+        self.has_unconditional_external_wake_up_to(u8::MAX)
+    }
+
+    /// Returns `true` when at least one `wake_inputs` slot within `0..wake_input_count`
+    /// is a powered-subsystem wake source (`pin <= max_pin`, `wake_enabled == true`,
+    /// `WakePinKind::PoweredSubsystem`, e.g., LoRa `DIO1` or EPD `BUSY`).
+    pub const fn has_powered_subsystem_wake_up_to(&self, max_pin: u8) -> bool {
+        let len = if self.wake_input_count < MAX_DIGITAL_INPUTS {
+            self.wake_input_count
+        } else {
+            MAX_DIGITAL_INPUTS
+        };
+        let mut i = 0usize;
+        while i < len {
+            if let Some(input) = self.wake_inputs[i] {
+                if input.wake_enabled
+                    && input.pin <= max_pin
+                    && matches!(input.wake_kind, WakePinKind::PoweredSubsystem)
+                {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Returns `true` when at least one powered-subsystem wake source is present.
+    #[inline]
+    pub const fn has_powered_subsystem_wake(&self) -> bool {
+        self.has_powered_subsystem_wake_up_to(u8::MAX)
+    }
+
+    /// Returns `true` when an external power latch (`HoldPin` or `Dff`) is configured
+    /// and can cleanly cut power on explicit shutdown.
+    #[inline]
+    pub const fn can_release_power_latch(&self) -> bool {
+        !matches!(self.power_latch, PowerLatchMode::None)
+    }
+
+    /// Returns `true` when deep sleep is guaranteed to be wakeable for pins `<= max_pin`:
+    /// - Refuses if a timer is armed (`timer_armed == true`) on an MCU that cannot
+    ///   timer-wake from deep sleep (`timer_wake_capable == false`).
+    /// - Requires at least one live wake source: an armed wake-capable timer, an
+    ///   unconditional external/analog wake source, or a powered-subsystem wake pin
+    ///   while `autonomous_subsys_awake == true`.
+    /// - Does **not** treat `power_latch` as a wake source (use [`Self::can_release_power_latch`]
+    ///   for explicit power-off shutdowns).
+    #[inline]
+    pub const fn can_enter_wakeable_deep_sleep_for_max_pin(
+        &self,
+        max_pin: u8,
+        timer_wake_capable: bool,
+        timer_armed: bool,
+        autonomous_subsys_awake: bool,
+    ) -> bool {
+        if timer_armed && !timer_wake_capable {
+            return false;
+        }
+        timer_armed
+            || self.has_unconditional_external_wake_up_to(max_pin)
+            || (autonomous_subsys_awake && self.has_powered_subsystem_wake_up_to(max_pin))
+    }
+
+    /// Returns `true` when deep sleep is guaranteed to be wakeable across all GPIO numbers.
+    #[inline]
+    pub const fn can_enter_wakeable_deep_sleep(
+        &self,
+        timer_wake_capable: bool,
+        timer_armed: bool,
+        autonomous_subsys_awake: bool,
+    ) -> bool {
+        self.can_enter_wakeable_deep_sleep_for_max_pin(
+            u8::MAX,
+            timer_wake_capable,
+            timer_armed,
+            autonomous_subsys_awake,
+        )
+    }
+
+    /// Returns `true` when at least one unconditional external (`pin <= max_pin`, `wake_enabled`) or
     /// analog wake source is armed, or when an external power latch cuts power on shutdown.
     #[inline]
     pub const fn can_enter_deep_sleep_for_max_pin(&self, max_pin: u8) -> bool {
-        self.has_enabled_digital_wake_up_to(max_pin)
-            || self.has_analog_wake
-            || !matches!(self.power_latch, PowerLatchMode::None)
+        self.has_unconditional_external_wake_up_to(max_pin) || self.can_release_power_latch()
     }
 
-    /// Returns `true` when at least one enabled digital or analog wake source is present,
+    /// Returns `true` when at least one unconditional external/analog wake source is present,
     /// or when an external power latch will cut power cleanly on shutdown.
     #[inline]
     pub const fn can_enter_deep_sleep(&self) -> bool {

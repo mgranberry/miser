@@ -9,6 +9,8 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::{Poll, Waker};
 
+use crate::sleep_plan::SleepPinPlan;
+
 /// Sleep depth inhibited by a [`SleepGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -227,5 +229,146 @@ impl ActiveWindowTracker {
     /// Number of completed (closed) active windows.
     pub const fn completed_windows(&self) -> u32 {
         self.completed_windows
+    }
+}
+
+/// Hardware and runtime wakeability context used to mint a [`DeepSleepPermit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeepSleepWakeContext {
+    /// Highest valid GPIO pin number capable of deep-sleep wake on this MCU
+    /// (e.g., `47` on nRF52840, `21` on ESP32-C3 / ESP32-S3 RTC_GPIO).
+    pub max_wake_pin: u8,
+    /// `true` if this MCU supports timed RTC wakeup from deep sleep
+    /// (`true` on ESP32, `false` on nRF52840 System OFF).
+    pub timer_wake_capable: bool,
+    /// `true` if a protocol or application timer is armed for wakeup.
+    pub timer_armed: bool,
+    /// `true` if an autonomous subsystem (e.g., LoRa radio RX) remains powered
+    /// during sleep and can assert a `WakePinKind::PoweredSubsystem` pin.
+    pub autonomous_subsys_awake: bool,
+    /// `true` when the caller intends an explicit external power-latch shutdown
+    /// rather than a wakeable deep sleep.
+    pub allow_power_latch_shutdown: bool,
+}
+
+impl DeepSleepWakeContext {
+    /// Convenience constructor for wakeable deep sleep (`allow_power_latch_shutdown = false`).
+    pub const fn wakeable(
+        max_wake_pin: u8,
+        timer_wake_capable: bool,
+        timer_armed: bool,
+        autonomous_subsys_awake: bool,
+    ) -> Self {
+        Self {
+            max_wake_pin,
+            timer_wake_capable,
+            timer_armed,
+            autonomous_subsys_awake,
+            allow_power_latch_shutdown: false,
+        }
+    }
+}
+
+/// Reason why [`DeepSleepPermit::try_new`] refused deep-sleep entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepSleepDenyReason {
+    /// One or more [`SleepGuard`] holds (`Light` or `Deep`) are active on [`SleepLock`].
+    SleepLocked,
+    /// A timer is armed (`timer_armed == true`), but this MCU cannot timer-wake from deep sleep.
+    TimerWakeUnsupported,
+    /// No live wake source is configured (and no permitted power-latch shutdown applies).
+    NoWakeSource,
+}
+
+/// Move-only `#[must_use]` capability token proving that deep sleep is unlocked and
+/// wakeable (or an explicitly permitted power-latch shutdown).
+///
+/// Private fields prevent forging a permit outside [`DeepSleepPermit::try_new`], and
+/// omitting `Clone`/`Copy` prevents reusing a stale permit after re-acquiring a [`SleepGuard`].
+///
+/// ```compile_fail
+/// use miser::sleep_lock::{DeepSleepPermit, DeepSleepWakeContext, SleepLock};
+/// use miser::sleep_plan::SleepPinPlan;
+/// fn require_clone<T: Clone>(_: T) {}
+/// let lock = SleepLock::new();
+/// let plan = SleepPinPlan::empty();
+/// let ctx = DeepSleepWakeContext::wakeable(21, true, true, false);
+/// let permit = DeepSleepPermit::try_new(&lock, &plan, ctx).unwrap();
+/// require_clone(permit);
+/// ```
+///
+/// ```compile_fail
+/// use miser::sleep_lock::DeepSleepPermit;
+/// let _forged = DeepSleepPermit { timer_armed: false, max_wake_pin: 21, _sealed: () };
+/// ```
+///
+/// Compiling twin:
+/// ```
+/// use miser::sleep_lock::{DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, SleepLock};
+/// use miser::sleep_plan::SleepPinPlan;
+/// let lock = SleepLock::new();
+/// let plan = SleepPinPlan::empty();
+/// let ctx = DeepSleepWakeContext::wakeable(21, true, true, false);
+/// let permit = DeepSleepPermit::try_new(&lock, &plan, ctx).unwrap();
+/// assert!(permit.timer_armed());
+/// assert_eq!(permit.max_wake_pin(), 21);
+/// let _guard = lock.acquire_no_deep_sleep();
+/// assert_eq!(
+///     DeepSleepPermit::try_new(&lock, &plan, ctx).unwrap_err(),
+///     DeepSleepDenyReason::SleepLocked
+/// );
+/// ```
+#[must_use = "DeepSleepPermit proves deep sleep is wakeable and unlocked"]
+#[derive(Debug)]
+pub struct DeepSleepPermit {
+    timer_armed: bool,
+    max_wake_pin: u8,
+    _sealed: (),
+}
+
+impl DeepSleepPermit {
+    /// Mint a [`DeepSleepPermit`] strictly when:
+    /// 1. `lock.can_deep_sleep()` is `true` (no `Light` or `Deep` guards held),
+    /// 2. `!ctx.timer_armed || ctx.timer_wake_capable`, and
+    /// 3. `plan.can_enter_wakeable_deep_sleep_for_max_pin(...)` is `true`, OR
+    ///    `ctx.allow_power_latch_shutdown && plan.can_release_power_latch()`.
+    pub fn try_new(
+        lock: &SleepLock,
+        plan: &SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+    ) -> Result<Self, DeepSleepDenyReason> {
+        if !lock.can_deep_sleep() {
+            return Err(DeepSleepDenyReason::SleepLocked);
+        }
+        if ctx.timer_armed && !ctx.timer_wake_capable {
+            return Err(DeepSleepDenyReason::TimerWakeUnsupported);
+        }
+        let wakeable = plan.can_enter_wakeable_deep_sleep_for_max_pin(
+            ctx.max_wake_pin,
+            ctx.timer_wake_capable,
+            ctx.timer_armed,
+            ctx.autonomous_subsys_awake,
+        );
+        let latch_ok = ctx.allow_power_latch_shutdown && plan.can_release_power_latch();
+        if !wakeable && !latch_ok {
+            return Err(DeepSleepDenyReason::NoWakeSource);
+        }
+        Ok(Self {
+            timer_armed: ctx.timer_armed,
+            max_wake_pin: ctx.max_wake_pin,
+            _sealed: (),
+        })
+    }
+
+    /// Whether a wakeup timer was armed when this permit was minted.
+    #[inline]
+    pub const fn timer_armed(&self) -> bool {
+        self.timer_armed
+    }
+
+    /// Maximum wake-capable GPIO pin validated when this permit was minted.
+    #[inline]
+    pub const fn max_wake_pin(&self) -> u8 {
+        self.max_wake_pin
     }
 }
