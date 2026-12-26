@@ -153,6 +153,16 @@ pub struct ActivePeripheral<'a, P, H: PeripheralDormancy<P>, const WAKE_ON_DROP:
     parent: &'a mut DormantPeripheral<P, H, WAKE_ON_DROP>,
 }
 
+impl<P, H: PeripheralDormancy<P>, const WAKE_ON_DROP: bool>
+    ActivePeripheral<'_, P, H, WAKE_ON_DROP>
+{
+    /// Explicitly park (return to sleep) this active peripheral guard.
+    #[inline]
+    pub fn park(self) {
+        drop(self);
+    }
+}
+
 impl<P, H: PeripheralDormancy<P>, const WAKE_ON_DROP: bool> Deref
     for ActivePeripheral<'_, P, H, WAKE_ON_DROP>
 {
@@ -218,6 +228,14 @@ impl RailPowerGate {
         Ok(self.pin_level())
     }
 
+    /// Acquire a linear [`RailPowerGuard`] that MUST be explicitly surrendered via
+    /// [`RailPowerGuard::park`] (trips a zero-release-cost drop-bomb in tests/debug/Kani
+    /// if silently dropped).
+    pub fn acquire_guard(&mut self) -> Result<(RailPowerGuard<'_>, bool), RailGateError> {
+        let level = self.acquire()?;
+        Ok((RailPowerGuard { gate: self }, level))
+    }
+
     pub fn release(&mut self) -> Result<bool, RailGateError> {
         let Some(next) = self.active_users.checked_sub(1) else {
             return Err(RailGateError::AlreadyReleased);
@@ -244,6 +262,52 @@ impl RailPowerGate {
 
     pub fn reset(&mut self) {
         self.active_users = 0;
+    }
+}
+
+/// Move-only (`!Clone`, `!Copy`) linear guard for an energized [`RailPowerGate`].
+///
+/// Must be explicitly surrendered via [`Self::park`]. In `test`, `debug_assertions`, and
+/// `kani` builds, dropping without calling `park()` trips a linear drop-bomb assertion
+/// (zero bytes and zero runtime cost in release builds).
+///
+/// ```compile_fail
+/// use miser::dormant::RailPowerGate;
+/// fn require_clone<T: Clone>(_: T) {}
+/// let mut gate = RailPowerGate::new(true);
+/// let (guard, _) = gate.acquire_guard().unwrap();
+/// require_clone(guard);
+/// ```
+///
+/// Compiling twin:
+/// ```
+/// use miser::dormant::RailPowerGate;
+/// let mut gate = RailPowerGate::new(true);
+/// let (guard, level) = gate.acquire_guard().unwrap();
+/// assert!(level);
+/// let parked_level = guard.park().unwrap();
+/// assert!(!parked_level);
+/// assert!(!gate.is_energized());
+/// ```
+#[must_use = "RailPowerGuard must be explicitly surrendered via park()"]
+#[derive(Debug)]
+pub struct RailPowerGuard<'a> {
+    gate: &'a mut RailPowerGate,
+}
+
+impl RailPowerGuard<'_> {
+    /// Explicitly release the rail hold and disarm the linear guard.
+    pub fn park(self) -> Result<bool, RailGateError> {
+        let res = self.gate.release();
+        core::mem::forget(self);
+        res
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for RailPowerGuard<'_> {
+    fn drop(&mut self) {
+        panic!("RailPowerGuard dropped without explicit park()!");
     }
 }
 

@@ -636,3 +636,72 @@ fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_relea
     assert!(Instant::now() >= deadline);
     assert!(lock.can_deep_sleep());
 }
+
+#[test]
+fn async_flash_write_tx_commit_abort_and_typed_commit() {
+    use miser::storage::{SectorIdx, SlotGeneration};
+
+    block_on(async {
+        let mut flash = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+        let mut store = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        store.record_boot_start(&mut flash).await.unwrap();
+        store.mark_boot_healthy(&mut flash).await.unwrap();
+
+        let tx_abort = store
+            .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"abort")
+            .await
+            .unwrap();
+        assert_eq!(tx_abort.target_sector(), SectorIdx::SECTOR_A);
+        assert_eq!(tx_abort.next_generation(), SlotGeneration::new(1).unwrap());
+        tx_abort.abort_and_quarantine(&mut flash).await.unwrap();
+        assert!(!store.committed_this_boot());
+
+        let mut verify = [0u8; 32];
+        let mut tx_ok = store
+            .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"async-v1")
+            .await
+            .unwrap();
+        tx_ok.write_payload(&mut flash, b"async-v1").await.unwrap();
+        let (sec, gen) = tx_ok
+            .commit_after_payload(&mut store, &mut flash, b"async-v1", &mut verify)
+            .await
+            .unwrap();
+        assert_eq!(sec, SectorIdx::SECTOR_A);
+        assert_eq!(gen, SlotGeneration::new(1).unwrap());
+        assert!(store.committed_this_boot());
+
+        // Second healthy boot exercises commit_config_typed -> Sector B, gen 2.
+        let mut store2 = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        store2.record_boot_start(&mut flash).await.unwrap();
+        store2.mark_boot_healthy(&mut flash).await.unwrap();
+        let (sec2, gen2) = store2
+            .commit_config_typed(
+                &mut flash,
+                BatteryChemistry::LiIon,
+                3_900,
+                b"async-v2",
+                &mut verify,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sec2, SectorIdx::SECTOR_B);
+        assert_eq!(gen2, SlotGeneration::new(2).unwrap());
+    });
+}
+
+#[test]
+#[should_panic(
+    expected = "AsyncFlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+)]
+fn async_flash_write_tx_silent_drop_trips_drop_bomb() {
+    block_on(async {
+        let mut flash = AsyncNorFlashAdapter::new(MockFlash::<STORE_SECTORS>::new(), 0).unwrap();
+        let mut store = AsyncPersistentConfigStore::open(&mut flash).await.unwrap();
+        store.record_boot_start(&mut flash).await.unwrap();
+        store.mark_boot_healthy(&mut flash).await.unwrap();
+        let _tx = store
+            .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"leaked")
+            .await
+            .unwrap();
+    });
+}

@@ -348,7 +348,10 @@ fn proof_persistent_config_store_real_torn_commits_and_boot_log_rollover() {
     );
 
     // Tear second commit after erase (step 0) + 4 payload bytes (steps 1..=4), before header (step 5):
-    let mut boot2 = PersistentConfigStore::open(&mut flash).unwrap();
+    let mut boot2 = match PersistentConfigStore::open(&mut flash) {
+        Ok(s) => s,
+        Err(_) => panic!("boot2 open must succeed"),
+    };
     assert!(boot2.record_boot_start(&mut flash) == Ok(1));
     assert!(boot2.mark_boot_healthy(&mut flash).is_ok());
     flash.tear_countdown = Some(5);
@@ -358,7 +361,10 @@ fn proof_persistent_config_store_real_torn_commits_and_boot_log_rollover() {
     assert!(!boot2.committed_this_boot());
 
     flash.tear_countdown = None;
-    let mut boot3 = PersistentConfigStore::open(&mut flash).unwrap();
+    let mut boot3 = match PersistentConfigStore::open(&mut flash) {
+        Ok(s) => s,
+        Err(_) => panic!("boot3 open must succeed"),
+    };
     let mut loaded = [0u8; 4];
     assert!(
         boot3.load_active(&flash, &mut loaded)
@@ -394,5 +400,141 @@ fn proof_persistent_config_store_real_torn_commits_and_boot_log_rollover() {
     kani::cover!(
         prior_unhealthy > BOOT_LOOP_DEFAULTS_THRESHOLD,
         "boot-log rollover caps carry at 6"
+    );
+}
+
+/// Proof #18: Linear `FlashWriteTx` two-phase commit/abort, `RailPowerGuard`, `SleepLockToken`,
+/// and zero-cost `PinNumber` / `SectorIdx` / `SlotGeneration` domain newtype boundaries.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_linear_obligations_and_domain_newtypes() {
+    use crate::dormant::RailPowerGate;
+    use crate::pins::{PinNumber, PIN_UNUSED};
+    use crate::sleep_lock::SleepLock;
+    use crate::storage::{SectorIdx, SlotGeneration};
+
+    let raw_pin: u8 = kani::any();
+    match PinNumber::new(raw_pin) {
+        None => assert!(raw_pin == PIN_UNUSED),
+        Some(p) => assert!(p.raw() == raw_pin && raw_pin != PIN_UNUSED),
+    }
+
+    let raw_sec: u8 = kani::any();
+    match SectorIdx::new(raw_sec) {
+        None => assert!((raw_sec as usize) >= STORE_SECTORS),
+        Some(s) => assert!(s.raw() == raw_sec && s.as_usize() < STORE_SECTORS),
+    }
+
+    let raw_gen: u32 = kani::any();
+    match SlotGeneration::new(raw_gen) {
+        None => assert!(raw_gen == 0),
+        Some(g) => {
+            assert!(g.raw() == raw_gen && raw_gen > 0);
+            match g.checked_next() {
+                None => assert!(raw_gen == u32::MAX),
+                Some(n) => assert!(n.raw() == raw_gen + 1),
+            }
+        }
+    }
+
+    // Linear RailPowerGuard explicit park disarms drop-bomb and restores idle state.
+    let active_high: bool = kani::any();
+    let mut rail = RailPowerGate::new(active_high);
+    let (guard, on_level) = match rail.acquire_guard() {
+        Ok(v) => v,
+        Err(_) => panic!("fresh rail acquire must succeed"),
+    };
+    assert!(on_level == active_high);
+    let off_level = match guard.park() {
+        Ok(v) => v,
+        Err(_) => panic!("park must succeed"),
+    };
+    assert!(off_level == !active_high && !rail.is_energized());
+
+    // Linear SleepLockToken explicit release disarms drop-bomb and restores can_deep_sleep.
+    let lock = SleepLock::new();
+    let use_light: bool = kani::any();
+    let tok = if use_light {
+        lock.acquire_linear_no_light_sleep()
+    } else {
+        lock.acquire_linear_no_deep_sleep()
+    };
+    assert!(!lock.can_deep_sleep());
+    tok.release();
+    assert!(lock.can_deep_sleep());
+
+    // Linear FlashWriteTx: symbolic commit vs abort_and_quarantine both disarm cleanly.
+    let do_commit: bool = kani::any();
+    let mut flash = TornNorMock::<32>::new();
+    let mut store = match PersistentConfigStore::open(&mut flash) {
+        Ok(s) => s,
+        Err(_) => panic!("open must succeed"),
+    };
+    assert!(store.record_boot_start(&mut flash) == Ok(1));
+    assert!(store.mark_boot_healthy(&mut flash).is_ok());
+    const PAYLOAD: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    let mut tx = match store.begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, &PAYLOAD) {
+        Ok(t) => t,
+        Err(_) => panic!("begin_commit must succeed"),
+    };
+    if do_commit {
+        assert!(tx.write_payload(&mut flash, &PAYLOAD).is_ok());
+        let mut verify = [0u8; 4];
+        let res = tx.commit_after_payload(&mut store, &mut flash, &PAYLOAD, &mut verify);
+        let expected_gen = match SlotGeneration::new(1) {
+            Some(g) => g,
+            None => panic!("1 is non-zero"),
+        };
+        assert!(res == Ok((SectorIdx::SECTOR_A, expected_gen)));
+        assert!(store.committed_this_boot());
+    } else {
+        assert!(tx.abort_and_quarantine(&mut flash).is_ok());
+        assert!(!store.committed_this_boot());
+    }
+
+    // Linear RtcStagingTx: symbolic commit vs abort both disarm cleanly.
+    {
+        use crate::retention::{
+            RetentionError, RtcAllocator, RtcBlockTag, RtcSlotHandle, RtcStorable,
+        };
+        #[derive(PartialEq, Eq)]
+        struct OneWord(u32);
+        impl RtcStorable for OneWord {
+            const TAG: RtcBlockTag = RtcBlockTag(0x30);
+            const VERSION: u8 = 1;
+            const PAYLOAD_WORDS: usize = 1;
+            fn payload_word(&self, _idx: usize) -> u32 {
+                self.0
+            }
+            fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+                Ok(Self(read_word(0)))
+            }
+        }
+        let val: u32 = kani::any();
+        let mut bank = [0u32; 4];
+        let mut alloc = RtcAllocator::for_bank(&bank);
+        let handle: RtcSlotHandle<OneWord> = match alloc.carve() {
+            Ok(h) => h,
+            Err(_) => panic!("carve must succeed"),
+        };
+        let mut rtc_tx = match handle.begin_stash(&mut bank) {
+            Ok(t) => t,
+            Err(_) => panic!("begin_stash must succeed"),
+        };
+        if do_commit {
+            rtc_tx.write_payload(&OneWord(val));
+            assert!(rtc_tx.commit().is_ok());
+            assert!(handle.restore(&bank) == Ok(OneWord(val)));
+        } else {
+            rtc_tx.abort();
+            assert!(handle.restore(&bank) == Err(RetentionError::EmptyOrTorn));
+        }
+    }
+
+    kani::cover!(do_commit, "FlashWriteTx and RtcStagingTx committed cleanly");
+    kani::cover!(!do_commit, "FlashWriteTx and RtcStagingTx aborted cleanly");
+    kani::cover!(
+        raw_pin == PIN_UNUSED,
+        "PIN_UNUSED rejected by PinNumber::new"
     );
 }

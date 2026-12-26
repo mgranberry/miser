@@ -413,3 +413,175 @@ fn hyp02_and_hyp03_deep_sleep_permit_and_od139_ble_idle_policy() {
         assert_eq!(ctrl.evaluate(60_500), BleIdleAction::Disconnect);
     }
 }
+
+#[test]
+fn domain_newtypes_are_zero_cost_and_validate_boundaries() {
+    use crate::pins::{PinNumber, PinReservationSet, PIN_UNUSED};
+    use crate::storage::{SectorIdx, SlotGeneration};
+
+    assert_eq!(core::mem::size_of::<PinNumber>(), 1);
+    assert_eq!(core::mem::size_of::<SectorIdx>(), 1);
+    assert_eq!(core::mem::size_of::<SlotGeneration>(), 4);
+
+    assert_eq!(PinNumber::new(PIN_UNUSED), None);
+    let p7 = PinNumber::new(7).expect("pin 7 valid");
+    assert_eq!(p7.raw(), 7);
+
+    let mut pins = PinReservationSet::<4>::new();
+    assert!(pins.reserve_pin(None).is_ok());
+    assert!(pins.reserve_pin(Some(p7)).is_ok());
+    assert!(pins.contains_pin(p7));
+    assert!(pins.reserve_pin(Some(p7)).is_err());
+
+    assert_eq!(SectorIdx::new(0), Some(SectorIdx::SECTOR_A));
+    assert_eq!(SectorIdx::new(1), Some(SectorIdx::SECTOR_B));
+    assert_eq!(SectorIdx::new(2), Some(SectorIdx::SECTOR_BOOT_LOG));
+    assert_eq!(SectorIdx::new(3), None);
+
+    assert_eq!(SlotGeneration::new(0), None);
+    let g1 = SlotGeneration::new(1).expect("gen 1 valid");
+    assert_eq!(g1.checked_next(), SlotGeneration::new(2));
+    assert_eq!(
+        SlotGeneration::new(u32::MAX)
+            .expect("max valid")
+            .checked_next(),
+        None
+    );
+}
+
+#[test]
+fn linear_obligations_clean_surrender_and_abort_paths() {
+    use crate::battery::BatteryChemistry;
+    use crate::dormant::RailPowerGate;
+    use crate::retention::{RetentionError, RtcAllocator, RtcBlockTag, RtcSlotHandle, RtcStorable};
+    use crate::sleep_lock::{SleepLevel, SleepLock};
+    use crate::storage::{InMemoryNorFlash, PersistentConfigStore, SectorIdx, SlotGeneration};
+
+    // 1. FlashWriteTx clean commit and explicit abort_and_quarantine
+    let mut flash = InMemoryNorFlash::<3>::new();
+    let mut store = PersistentConfigStore::open(&mut flash).expect("open");
+    store.record_boot_start(&mut flash).expect("boot start");
+    store.mark_boot_healthy(&mut flash).expect("boot healthy");
+
+    let tx_abort = store
+        .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"abort-me")
+        .expect("begin abort");
+    assert_eq!(tx_abort.target_sector(), SectorIdx::SECTOR_A);
+    assert_eq!(
+        tx_abort.next_generation(),
+        SlotGeneration::new(1).expect("g1")
+    );
+    tx_abort.abort_and_quarantine(&mut flash).expect("abort");
+    assert!(!store.committed_this_boot());
+
+    let mut verify = [0u8; 16];
+    let mut tx_ok = store
+        .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"commit-ok")
+        .expect("begin commit");
+    tx_ok
+        .write_payload(&mut flash, b"commit-ok")
+        .expect("write");
+    let (sec, gen) = tx_ok
+        .commit_after_payload(&mut store, &mut flash, b"commit-ok", &mut verify)
+        .expect("commit");
+    assert_eq!(sec, SectorIdx::SECTOR_A);
+    assert_eq!(gen, SlotGeneration::new(1).expect("g1"));
+    assert!(store.committed_this_boot());
+
+    // 2. RailPowerGuard explicit park
+    let mut rail = RailPowerGate::new(true);
+    let (guard, level) = rail.acquire_guard().expect("acquire");
+    assert!(level);
+    let parked_level = guard.park().expect("park");
+    assert!(!parked_level);
+    assert!(!rail.is_energized());
+
+    // 3. SleepLockToken explicit release
+    let lock = SleepLock::new();
+    let tok = lock.acquire_linear_no_light_sleep();
+    assert_eq!(tok.level(), SleepLevel::Light);
+    assert!(!lock.can_light_sleep());
+    tok.release();
+    assert!(lock.can_deep_sleep());
+
+    // 4. RtcStagingTx clean commit and explicit abort
+    #[derive(Debug, PartialEq, Eq)]
+    struct WordVal(u32);
+    impl RtcStorable for WordVal {
+        const TAG: RtcBlockTag = RtcBlockTag(0x21);
+        const VERSION: u8 = 1;
+        const PAYLOAD_WORDS: usize = 1;
+        fn payload_word(&self, _idx: usize) -> u32 {
+            self.0
+        }
+        fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+            Ok(Self(read_word(0)))
+        }
+    }
+    let mut bank = [0u32; 8];
+    let mut alloc = RtcAllocator::for_bank(&bank);
+    let handle: RtcSlotHandle<WordVal> = alloc.carve().expect("carve");
+    let mut rtc_tx = handle.begin_stash(&mut bank).expect("begin_stash");
+    rtc_tx.write_payload(&WordVal(0xCAFE_BABE));
+    rtc_tx.commit().expect("commit");
+    assert_eq!(handle.restore(&bank), Ok(WordVal(0xCAFE_BABE)));
+
+    let rtc_abort = handle.begin_stash(&mut bank).expect("begin_stash abort");
+    rtc_abort.abort();
+    assert_eq!(handle.restore(&bank), Err(RetentionError::EmptyOrTorn));
+}
+
+#[test]
+#[should_panic(
+    expected = "FlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+)]
+fn flash_write_tx_silent_drop_trips_drop_bomb() {
+    use crate::battery::BatteryChemistry;
+    use crate::storage::{InMemoryNorFlash, PersistentConfigStore};
+
+    let mut flash = InMemoryNorFlash::<3>::new();
+    let mut store = PersistentConfigStore::open(&mut flash).expect("open");
+    store.record_boot_start(&mut flash).expect("boot start");
+    store.mark_boot_healthy(&mut flash).expect("boot healthy");
+    let _tx = store
+        .begin_commit(&mut flash, BatteryChemistry::LiIon, 3_900, b"leaked")
+        .expect("begin");
+}
+
+#[test]
+#[should_panic(expected = "RailPowerGuard dropped without explicit park()!")]
+fn rail_power_guard_silent_drop_trips_drop_bomb() {
+    use crate::dormant::RailPowerGate;
+    let mut rail = RailPowerGate::new(true);
+    let (_guard, _) = rail.acquire_guard().expect("acquire");
+}
+
+#[test]
+#[should_panic(expected = "SleepLockToken dropped without explicit release()!")]
+fn sleep_lock_token_silent_drop_trips_drop_bomb() {
+    use crate::sleep_lock::SleepLock;
+    let lock = SleepLock::new();
+    let _tok = lock.acquire_linear_no_deep_sleep();
+}
+
+#[test]
+#[should_panic(expected = "RtcStagingTx dropped without explicit commit() or abort()!")]
+fn rtc_staging_tx_silent_drop_trips_drop_bomb() {
+    use crate::retention::{RetentionError, RtcAllocator, RtcBlockTag, RtcSlotHandle, RtcStorable};
+    struct WordVal(u32);
+    impl RtcStorable for WordVal {
+        const TAG: RtcBlockTag = RtcBlockTag(0x22);
+        const VERSION: u8 = 1;
+        const PAYLOAD_WORDS: usize = 1;
+        fn payload_word(&self, _idx: usize) -> u32 {
+            self.0
+        }
+        fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+            Ok(Self(read_word(0)))
+        }
+    }
+    let mut bank = [0u32; 8];
+    let mut alloc = RtcAllocator::for_bank(&bank);
+    let handle: RtcSlotHandle<WordVal> = alloc.carve().expect("carve");
+    let _tx = handle.begin_stash(&mut bank).expect("begin_stash");
+}

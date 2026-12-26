@@ -67,6 +67,33 @@ impl SleepLock {
         }
     }
 
+    /// Acquire a linear [`SleepLockToken`] inhibiting Deep Sleep that MUST be explicitly
+    /// surrendered via [`SleepLockToken::release`] (trips a zero-release-cost drop-bomb
+    /// in tests/debug/Kani if silently dropped).
+    pub fn acquire_linear_no_deep_sleep(&self) -> SleepLockToken<'_> {
+        let mut c = self.counts.get();
+        c.no_deep = c.no_deep.saturating_add(1);
+        self.counts.set(c);
+        SleepLockToken {
+            lock: self,
+            level: SleepLevel::Deep,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Acquire a linear [`SleepLockToken`] inhibiting Light & Deep Sleep that MUST be
+    /// explicitly surrendered via [`SleepLockToken::release`].
+    pub fn acquire_linear_no_light_sleep(&self) -> SleepLockToken<'_> {
+        let mut c = self.counts.get();
+        c.no_light = c.no_light.saturating_add(1);
+        self.counts.set(c);
+        SleepLockToken {
+            lock: self,
+            level: SleepLevel::Light,
+            _not_send: PhantomData,
+        }
+    }
+
     pub fn can_light_sleep(&self) -> bool {
         self.counts.get().no_light == 0
     }
@@ -144,11 +171,68 @@ impl SleepGuard<'_> {
     pub const fn level(&self) -> SleepLevel {
         self.level
     }
+
+    /// Explicitly release this sleep inhibition guard.
+    #[inline]
+    pub fn release(self) {
+        drop(self);
+    }
 }
 
 impl Drop for SleepGuard<'_> {
     fn drop(&mut self) {
         self.lock.release(self.level);
+    }
+}
+
+/// Move-only (`!Clone`, `!Copy`) linear sleep-lock token that MUST be explicitly
+/// surrendered via [`Self::release`].
+///
+/// In `test`, `debug_assertions`, and `kani` builds, dropping without calling `release()`
+/// trips a linear drop-bomb assertion (0 B and zero runtime overhead in release builds).
+///
+/// ```compile_fail
+/// use miser::sleep_lock::SleepLock;
+/// fn require_clone<T: Clone>(_: T) {}
+/// let lock = SleepLock::new();
+/// let tok = lock.acquire_linear_no_deep_sleep();
+/// require_clone(tok);
+/// ```
+///
+/// Compiling twin:
+/// ```
+/// use miser::sleep_lock::{SleepLevel, SleepLock};
+/// let lock = SleepLock::new();
+/// let tok = lock.acquire_linear_no_deep_sleep();
+/// assert_eq!(tok.level(), SleepLevel::Deep);
+/// assert!(!lock.can_deep_sleep());
+/// tok.release();
+/// assert!(lock.can_deep_sleep());
+/// ```
+#[must_use = "SleepLockToken must be explicitly surrendered via release()"]
+#[derive(Debug)]
+pub struct SleepLockToken<'a> {
+    lock: &'a SleepLock,
+    level: SleepLevel,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl SleepLockToken<'_> {
+    pub const fn level(&self) -> SleepLevel {
+        self.level
+    }
+
+    /// Explicitly release the sleep-lock hold and disarm the linear token.
+    pub fn release(self) {
+        self.lock.release(self.level);
+        core::mem::forget(self);
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for SleepLockToken<'_> {
+    fn drop(&mut self) {
+        panic!("SleepLockToken dropped without explicit release()!");
     }
 }
 

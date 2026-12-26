@@ -328,14 +328,15 @@ impl<T: RtcStorable, const MAGIC: u16> RtcSlotHandle<T, MAGIC> {
         Self::TOTAL_WORDS
     }
 
-    /// Commit `value` into `bank` using the 4-phase torn-write-safe protocol
-    /// (`hdr=0 -> fence -> payload[0..N] -> csum -> fence -> hdr -> fence`) with
-    /// zero stack scratch.
-    pub fn stash<B: RtcWordBank + ?Sized>(
+    /// Begin a two-phase linear RTC staging transaction (`hdr=0 -> fence`).
+    ///
+    /// The returned [`RtcStagingTx`] MUST be explicitly finalized via [`RtcStagingTx::commit`]
+    /// or [`RtcStagingTx::abort`] (dropping mid-stage trips a zero-release-cost drop-bomb in
+    /// tests/debug/Kani).
+    pub fn begin_stash<'a, B: RtcWordBank + ?Sized>(
         &self,
-        bank: &mut B,
-        value: &T,
-    ) -> Result<(), RetentionError> {
+        bank: &'a mut B,
+    ) -> Result<RtcStagingTx<'a, T, B, MAGIC>, RetentionError> {
         if !T::TAG.is_valid() {
             return Err(RetentionError::InvalidTag);
         }
@@ -347,30 +348,32 @@ impl<T: RtcStorable, const MAGIC: u16> RtcSlotHandle<T, MAGIC> {
             return Err(RetentionError::BankTooSmall);
         }
 
-        let header = encode_header_with_magic(MAGIC, T::TAG, T::VERSION);
-        let mut acc = checksum_init(header);
-
         // Phase 1: invalidate header before overwriting payload.
         bank.write_word(base, 0);
         bank.commit_fence();
 
-        // Phase 2: stream payload words and fold checksum.
-        let mut i = 0usize;
-        while i < T::PAYLOAD_WORDS {
-            let w = value.payload_word(i);
-            acc = checksum_step(acc, w);
-            bank.write_word(base + 1 + i, w);
-            i += 1;
-        }
+        let header = encode_header_with_magic(MAGIC, T::TAG, T::VERSION);
+        Ok(RtcStagingTx {
+            bank,
+            base,
+            header,
+            checksum: checksum_init(header),
+            payload_written: false,
+            _ty: PhantomData,
+        })
+    }
 
-        // Phase 3: write checksum and fence before committing header.
-        bank.write_word(base + 1 + T::PAYLOAD_WORDS, acc);
-        bank.commit_fence();
-
-        // Phase 4: atomically commit header word and fence.
-        bank.write_word(base, header);
-        bank.commit_fence();
-        Ok(())
+    /// Commit `value` into `bank` using the 4-phase torn-write-safe protocol
+    /// (`hdr=0 -> fence -> payload[0..N] -> csum -> fence -> hdr -> fence`) with
+    /// zero stack scratch.
+    pub fn stash<B: RtcWordBank + ?Sized>(
+        &self,
+        bank: &mut B,
+        value: &T,
+    ) -> Result<(), RetentionError> {
+        let mut tx = self.begin_stash(bank)?;
+        tx.write_payload(value);
+        tx.commit()
     }
 
     /// Validate header magic/tag/version and streaming rotate-XOR checksum, then decode `T`
@@ -420,6 +423,122 @@ impl<T: RtcStorable, const MAGIC: u16> RtcSlotHandle<T, MAGIC> {
         bank.write_word(base, 0);
         bank.commit_fence();
         Ok(())
+    }
+}
+
+/// Move-only (`!Clone`, `!Copy`) linear staging transaction minted by
+/// [`RtcSlotHandle::begin_stash`].
+///
+/// Must be explicitly finalized via [`Self::commit`] or [`Self::abort`]. Dropping without
+/// finalizing trips a zero-release-cost drop-bomb in `test`, `debug_assertions`, and `kani`.
+///
+/// ```compile_fail
+/// use miser::retention::{RtcAllocator, RtcBlockTag, RtcSlotHandle, RtcStorable, RetentionError};
+/// struct Demo(u32);
+/// impl RtcStorable for Demo {
+///     const TAG: RtcBlockTag = RtcBlockTag(0x10);
+///     const VERSION: u8 = 1;
+///     const PAYLOAD_WORDS: usize = 1;
+///     fn payload_word(&self, _idx: usize) -> u32 { self.0 }
+///     fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+///         Ok(Self(read_word(0)))
+///     }
+/// }
+/// fn require_clone<T: Clone>(_: T) {}
+/// let mut bank = [0u32; 8];
+/// let mut alloc = RtcAllocator::for_bank(&bank);
+/// let handle: RtcSlotHandle<Demo> = alloc.carve().unwrap();
+/// let tx = handle.begin_stash(&mut bank).unwrap();
+/// require_clone(tx);
+/// ```
+///
+/// Compiling twin:
+/// ```
+/// use miser::retention::{RtcAllocator, RtcBlockTag, RtcSlotHandle, RtcStorable, RetentionError};
+/// #[derive(Debug, PartialEq, Eq)]
+/// struct Demo(u32);
+/// impl RtcStorable for Demo {
+///     const TAG: RtcBlockTag = RtcBlockTag(0x10);
+///     const VERSION: u8 = 1;
+///     const PAYLOAD_WORDS: usize = 1;
+///     fn payload_word(&self, _idx: usize) -> u32 { self.0 }
+///     fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+///         Ok(Self(read_word(0)))
+///     }
+/// }
+/// let mut bank = [0u32; 8];
+/// let mut alloc = RtcAllocator::for_bank(&bank);
+/// let handle: RtcSlotHandle<Demo> = alloc.carve().unwrap();
+/// let mut tx = handle.begin_stash(&mut bank).unwrap();
+/// tx.write_payload(&Demo(0xABCD_1234));
+/// tx.commit().unwrap();
+/// assert_eq!(handle.restore(&bank), Ok(Demo(0xABCD_1234)));
+/// ```
+#[must_use = "RtcStagingTx must be explicitly finalized via commit() or abort()"]
+pub struct RtcStagingTx<
+    'a,
+    T: RtcStorable,
+    B: RtcWordBank + ?Sized,
+    const MAGIC: u16 = RTC_RETENTION_MAGIC,
+> {
+    bank: &'a mut B,
+    base: usize,
+    header: u32,
+    checksum: u32,
+    payload_written: bool,
+    _ty: PhantomData<T>,
+}
+
+impl<T: RtcStorable, B: RtcWordBank + ?Sized, const MAGIC: u16> RtcStagingTx<'_, T, B, MAGIC> {
+    /// Phase 2: stream payload words into the bank and fold the rotate-XOR checksum.
+    pub fn write_payload(&mut self, value: &T) {
+        let mut acc = checksum_init(self.header);
+        let mut i = 0usize;
+        while i < T::PAYLOAD_WORDS {
+            let w = value.payload_word(i);
+            acc = checksum_step(acc, w);
+            self.bank.write_word(self.base + 1 + i, w);
+            i += 1;
+        }
+        self.checksum = acc;
+        self.payload_written = true;
+    }
+
+    /// Phases 3 & 4: write checksum, fence, commit header word, fence, and disarm.
+    ///
+    /// Fails closed with [`RetentionError::EmptyOrTorn`] (keeping header invalidated) if
+    /// [`Self::write_payload`] was not called before `commit()`.
+    pub fn commit(self) -> Result<(), RetentionError> {
+        let res = if !self.payload_written {
+            self.bank.write_word(self.base, 0);
+            self.bank.commit_fence();
+            Err(RetentionError::EmptyOrTorn)
+        } else {
+            self.bank
+                .write_word(self.base + 1 + T::PAYLOAD_WORDS, self.checksum);
+            self.bank.commit_fence();
+            self.bank.write_word(self.base, self.header);
+            self.bank.commit_fence();
+            Ok(())
+        };
+        core::mem::forget(self);
+        res
+    }
+
+    /// Explicitly abort the staged write, leaving header invalidated (`0`), and disarm.
+    pub fn abort(self) {
+        self.bank.write_word(self.base, 0);
+        self.bank.commit_fence();
+        core::mem::forget(self);
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl<T: RtcStorable, B: RtcWordBank + ?Sized, const MAGIC: u16> Drop
+    for RtcStagingTx<'_, T, B, MAGIC>
+{
+    fn drop(&mut self) {
+        panic!("RtcStagingTx dropped without explicit commit() or abort()!");
     }
 }
 

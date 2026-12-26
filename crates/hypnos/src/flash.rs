@@ -12,9 +12,9 @@ use embedded_storage_async::nor_flash::{
 use miser::battery::{is_battery_safe_for_flash_write, BatteryChemistry};
 use miser::storage::{
     plan_slot_commit, select_active_slot, step_boot_streak, ConfigLoadChoice, FailedSectors,
-    NorFlashRegion, SlotHeader, SlotSummary, StorageError, BOOT_ENTRY_HEALTHY, BOOT_ENTRY_STARTED,
-    BOOT_LOG_ENTRIES, BOOT_LOG_MAGIC, CONFIG_SLOT_MAGIC, SECTOR_SIZE, SLOT_HEADER_LEN,
-    STORE_SECTORS,
+    NorFlashRegion, SectorIdx, SlotGeneration, SlotHeader, SlotSummary, StorageError,
+    BOOT_ENTRY_HEALTHY, BOOT_ENTRY_STARTED, BOOT_LOG_ENTRIES, BOOT_LOG_MAGIC, CONFIG_SLOT_MAGIC,
+    SECTOR_SIZE, SLOT_HEADER_LEN, STORE_SECTORS,
 };
 use miser::tlv::{crc16_ccitt_false, crc16_ccitt_false_update};
 
@@ -553,5 +553,204 @@ impl AsyncPersistentConfigStore {
         }
         self.committed_this_boot = true;
         Ok((target_sector, next_seq))
+    }
+
+    /// Typed wrapper over [`Self::commit_config`] returning `(SectorIdx, SlotGeneration)`.
+    pub async fn commit_config_typed<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        chemistry: BatteryChemistry,
+        battery_mv: u16,
+        payload: &[u8],
+        verify_buf: &mut [u8],
+    ) -> Result<(SectorIdx, SlotGeneration), StorageError> {
+        let (sec, seq) = self
+            .commit_config(flash, chemistry, battery_mv, payload, verify_buf)
+            .await?;
+        let Some(sector) = SectorIdx::new(sec as u8) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        let Some(gen) = SlotGeneration::new(seq) else {
+            return Err(StorageError::SequenceExhausted);
+        };
+        Ok((sector, gen))
+    }
+
+    /// Begin a linear two-phase async `"MHCF"` commit transaction on the inactive sector.
+    ///
+    /// Erases the target sector and returns an [`AsyncFlashWriteTx`] that MUST be finalized
+    /// via [`AsyncFlashWriteTx::commit_after_payload`] or [`AsyncFlashWriteTx::abort_and_quarantine`].
+    pub async fn begin_commit<F: AsyncNorFlashRegion>(
+        &self,
+        flash: &mut F,
+        chemistry: BatteryChemistry,
+        battery_mv: u16,
+        payload: &[u8],
+    ) -> Result<AsyncFlashWriteTx, StorageError> {
+        let a = self.probe_slot(flash, self.slot_a);
+        let b = self.probe_slot(flash, self.slot_b);
+        let (target_raw, next_seq_raw) = plan_slot_commit(
+            a,
+            b,
+            self.is_boot_healthy(),
+            self.committed_this_boot,
+            is_battery_safe_for_flash_write(chemistry, battery_mv),
+        )?;
+        if payload.len() > SECTOR_SIZE - SLOT_HEADER_LEN {
+            return Err(StorageError::PayloadTooLarge);
+        }
+        let Some(target_sector) = SectorIdx::new(target_raw as u8) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        let Some(next_seq) = SlotGeneration::new(next_seq_raw) else {
+            return Err(StorageError::SequenceExhausted);
+        };
+        flash.erase_sector(target_sector.as_usize()).await?;
+        Ok(AsyncFlashWriteTx {
+            target_sector,
+            next_seq,
+            payload_len: payload.len() as u16,
+            crc16: 0,
+            payload_written: false,
+        })
+    }
+}
+
+/// Move-only (`!Clone`, `!Copy`) linear two-phase async `"MHCF"` flash-write transaction guard.
+///
+/// Minted by [`AsyncPersistentConfigStore::begin_commit`]. Must be explicitly finalized via
+/// [`Self::commit_after_payload`] or [`Self::abort_and_quarantine`]; dropping mid-write trips
+/// a zero-release-cost drop-bomb in `test`, `debug_assertions`, and `kani` builds.
+///
+/// ```compile_fail
+/// use hypnos::flash::AsyncFlashWriteTx;
+/// fn require_clone<T: Clone>(_: T) {}
+/// fn check(tx: AsyncFlashWriteTx) {
+///     require_clone(tx);
+/// }
+/// ```
+///
+/// Compiling twin:
+/// ```
+/// use hypnos::flash::AsyncFlashWriteTx;
+/// fn accept_linear(tx: AsyncFlashWriteTx) {
+///     let _sector = tx.target_sector();
+///     let _gen = tx.next_generation();
+///     core::mem::forget(tx);
+/// }
+/// let _ = accept_linear as fn(AsyncFlashWriteTx);
+/// ```
+#[must_use = "AsyncFlashWriteTx must be finalized via commit_after_payload() or abort_and_quarantine()"]
+#[derive(Debug)]
+pub struct AsyncFlashWriteTx {
+    target_sector: SectorIdx,
+    next_seq: SlotGeneration,
+    payload_len: u16,
+    crc16: u16,
+    payload_written: bool,
+}
+
+impl AsyncFlashWriteTx {
+    #[inline]
+    pub const fn target_sector(&self) -> SectorIdx {
+        self.target_sector
+    }
+
+    #[inline]
+    pub const fn next_generation(&self) -> SlotGeneration {
+        self.next_seq
+    }
+
+    pub async fn write_payload<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+        payload: &[u8],
+    ) -> Result<(), StorageError> {
+        if payload.len() != self.payload_len as usize {
+            return Err(StorageError::PayloadTooLarge);
+        }
+        flash
+            .program_bytes(self.target_sector.as_usize(), SLOT_HEADER_LEN, payload)
+            .await?;
+        self.crc16 = crc16_ccitt_false(payload);
+        self.payload_written = true;
+        Ok(())
+    }
+
+    pub async fn commit_after_payload<F: AsyncNorFlashRegion>(
+        self,
+        store: &mut AsyncPersistentConfigStore,
+        flash: &mut F,
+        expected_payload: &[u8],
+        verify_buf: &mut [u8],
+    ) -> Result<(SectorIdx, SlotGeneration), StorageError> {
+        let target_sector = self.target_sector;
+        let next_seq = self.next_seq;
+        let payload_len = self.payload_len;
+        let crc16 = self.crc16;
+        let payload_written = self.payload_written;
+        core::mem::forget(self);
+
+        let sector = target_sector.as_usize();
+        if !payload_written
+            || expected_payload.len() != payload_len as usize
+            || expected_payload.len() > verify_buf.len()
+        {
+            let _ = flash.erase_sector(sector).await;
+            return Err(StorageError::VerifyFailed);
+        }
+        let hdr = SlotHeader {
+            magic: CONFIG_SLOT_MAGIC,
+            seq: next_seq.raw(),
+            payload_len,
+            flags: 0,
+            crc16,
+            reserved: 0,
+        };
+        if let Err(err) = flash.program_bytes(sector, 0, &hdr.encode()).await {
+            let _ = flash.erase_sector(sector).await;
+            return Err(err);
+        }
+        if store.probe_slot(flash, sector)
+            != Some(SlotSummary {
+                seq: next_seq.raw(),
+                len: expected_payload.len(),
+            })
+        {
+            let _ = flash.erase_sector(sector).await;
+            return Err(StorageError::VerifyFailed);
+        }
+        if flash
+            .read(
+                sector,
+                SLOT_HEADER_LEN,
+                &mut verify_buf[..expected_payload.len()],
+            )
+            .is_err()
+            || &verify_buf[..expected_payload.len()] != expected_payload
+        {
+            let _ = flash.erase_sector(sector).await;
+            return Err(StorageError::VerifyFailed);
+        }
+        store.committed_this_boot = true;
+        Ok((target_sector, next_seq))
+    }
+
+    pub async fn abort_and_quarantine<F: AsyncNorFlashRegion>(
+        self,
+        flash: &mut F,
+    ) -> Result<(), StorageError> {
+        let sector = self.target_sector.as_usize();
+        core::mem::forget(self);
+        flash.erase_sector(sector).await
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for AsyncFlashWriteTx {
+    fn drop(&mut self) {
+        panic!(
+            "AsyncFlashWriteTx dropped without explicit commit_after_payload() or abort_and_quarantine()!"
+        );
     }
 }
