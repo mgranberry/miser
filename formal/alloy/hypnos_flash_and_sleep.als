@@ -805,3 +805,35 @@ run WitnessEsp32DeepSleepWithRtcFast         for 4 but 1..6 steps
 run WitnessNrf5xDeepSleepExternalWake        for 4 but 1..5 steps
 run WitnessActiveWithAwakePeripheralsAndRails for 4 but 1..7 steps
 run WitnessPinUnusedSharedAndRealPinsDisjoint for 4 but 1..6 steps
+
+-- Part C. A bank may contain independently valid blocks from different sleeps.
+-- A recovery selects the entire declared schema from one published generation.
+sig Stamp {}
+one sig CheckpointBank {
+  required: some RetainedObligation,
+  published: lone Stamp,
+  validRecord: RetainedObligation -> lone Stamp
+}
+
+pred AcceptCheckpoint {
+  one CheckpointBank.published
+  CheckpointBank.required in CheckpointBank.validRecord.(CheckpointBank.published)
+}
+
+assert CompleteCheckpoint {
+  AcceptCheckpoint implies (
+    all r: CheckpointBank.required |
+      one r.(CheckpointBank.validRecord) and
+      r.(CheckpointBank.validRecord) = CheckpointBank.published
+  )
+}
+
+pred WitnessCompleteCheckpoint {
+  AcceptCheckpoint
+  some disj a, b: CheckpointBank.required | a != b
+  some r: RetainedObligation - CheckpointBank.required |
+    some r.(CheckpointBank.validRecord) - CheckpointBank.published
+}
+
+check CompleteCheckpoint for 4 but 1..4 steps
+run WitnessCompleteCheckpoint for 4 but 1..4 steps

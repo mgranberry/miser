@@ -25,6 +25,7 @@ pub mod cadence;
 pub mod claim_window;
 pub mod clocks;
 pub mod dormant;
+pub mod handoff;
 pub mod lease;
 pub mod pins;
 pub mod retention;

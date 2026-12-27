@@ -6,6 +6,7 @@ use core::future::Future;
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
+use miser::handoff::WakeAccess;
 use miser::sleep_lock::{SleepLock, SleepLockCapacityError};
 use miser::wake_hooks::{HookSpec, WakePlan, WakeQueue, WakeScheduler};
 
@@ -199,7 +200,7 @@ impl<const N: usize> HypnosRunner<N> {
     /// - Always releases the `SleepLock` guard when returning or when the future is dropped.
     pub async fn run_forced_wake<Mandatory, Out, HookFn, HookFut>(
         &mut self,
-        lock: &SleepLock,
+        access: &WakeAccess<'_>,
         next_radio_deadline: Option<Instant>,
         early_window_ms: u32,
         mandatory: Mandatory,
@@ -210,7 +211,7 @@ impl<const N: usize> HypnosRunner<N> {
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
-        let _light_guard = lock.acquire_no_light_sleep()?;
+        let _light_guard = access.lock().acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
@@ -262,7 +263,7 @@ impl<const N: usize> HypnosRunner<N> {
     ///   overrun suspension) and releases `SleepLock` on return or future drop.
     pub async fn run_standalone_due<HookFn, HookFut>(
         &mut self,
-        lock: &SleepLock,
+        access: &WakeAccess<'_>,
         next_radio_deadline: Option<Instant>,
         early_window_ms: u32,
         mut run_hook: HookFn,
@@ -271,7 +272,7 @@ impl<const N: usize> HypnosRunner<N> {
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
-        let _light_guard = lock.acquire_no_light_sleep()?;
+        let _light_guard = access.lock().acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
         let headroom = Self::headroom_until(now, next_radio_deadline);
@@ -306,7 +307,7 @@ impl<const N: usize> HypnosRunner<N> {
     /// Returns `(total_executed, total_deferred)` across all standalone wakes before `deadline`.
     pub async fn sleep_and_service_until<HookFn, HookFut>(
         &mut self,
-        lock: &SleepLock,
+        access: &WakeAccess<'_>,
         deadline: Instant,
         early_window_ms: u32,
         mut run_hook: HookFn,
@@ -339,7 +340,7 @@ impl<const N: usize> HypnosRunner<N> {
                 break;
             }
             let rep = self
-                .run_standalone_due(lock, Some(deadline), early_window_ms, &mut run_hook)
+                .run_standalone_due(access, Some(deadline), early_window_ms, &mut run_hook)
                 .await?;
             total_executed = total_executed.saturating_add(u16::from(rep.executed));
             total_deferred = total_deferred.saturating_add(u16::from(rep.deferred));

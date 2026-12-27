@@ -3,7 +3,7 @@
 
 use miser::clocks::CpuClockProfile;
 use miser::dormant::IdleAuditReport;
-use miser::sleep_lock::DeepSleepPermit;
+use miser::handoff::{Error, PreparedSleep};
 use miser::sleep_plan::SleepPinPlan;
 
 /// Awake CPU clock divider / frequency tiering control.
@@ -17,19 +17,15 @@ pub trait RcCalibrator {
     async fn measure_rc_period_q19(&mut self) -> Option<u32>;
 }
 
-/// Terminal deep-sleep / System OFF executor with pre-sleep idle-leak audit.
-///
-/// Entry is type-gated on a move-only [`DeepSleepPermit`] minted from `(&SleepLock, &SleepPinPlan,
-/// DeepSleepWakeContext)` so un-wakeable or sleep-locked calls cannot compile.
+/// Terminal retained sleep. Complete hardware preflight before calling
+/// [`PreparedSleep::enter`]. On refusal explicitly abort the preparation.
 pub trait DeepSleepExecutor {
     fn audit_idle(&self) -> IdleAuditReport;
     fn enter_deep_sleep(
         &mut self,
-        permit: DeepSleepPermit,
-        plan: &SleepPinPlan,
+        prepared: PreparedSleep<'_>,
         extra_preserved_pins: &[u8],
-        wake_after_ms: Option<u64>,
-    ) -> !;
+    ) -> Result<core::convert::Infallible, Error>;
 }
 
 /// Combined platform interface for CPU clock tiering, idle audits, and sleep-hold pins.

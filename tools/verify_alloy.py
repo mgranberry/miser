@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOY_MODEL = ROOT / "formal" / "alloy" / "hypnos_flash_and_sleep.als"
 
 REQUIRED_CHECKS: tuple[str, ...] = (
+    "CompleteCheckpoint",
     "GoldenNeverErased",
     "AlwaysOneValidReadableSector",
     "PayloadBeforeHeaderCommit",
@@ -29,6 +30,7 @@ REQUIRED_CHECKS: tuple[str, ...] = (
 )
 
 REQUIRED_WITNESSES: tuple[str, ...] = (
+    "WitnessCompleteCheckpoint",
     "WitnessTornWritePreservesActive",
     "WitnessRollbackAndFailedSectorCleanup",
     "WitnessTwoHealthyBootsTwoCommits",
@@ -42,6 +44,11 @@ REQUIRED_WITNESSES: tuple[str, ...] = (
 # 1-to-1 pairing between every Alloy safety assertion and its production Kani harness(es).
 # Deleting or renaming either side fails this gate.
 ALLOY_TO_KANI_PAIRING: dict[str, tuple[tuple[str, str], ...]] = {
+    "CompleteCheckpoint": (
+        ("crates/miser/src/handoff/proofs.rs", "proof_handoff_generation"),
+        ("crates/miser/src/handoff/proofs.rs", "proof_handoff_one_shot_recovery"),
+        ("crates/miser/src/handoff/proofs.rs", "proof_handoff_capacity"),
+    ),
     "GoldenNeverErased": (
         ("crates/miser/src/kani_proofs/storage.rs", "proof_tlv_preflight_and_nor_storage_rollback"),
         ("crates/hypnos/src/kani_proofs.rs", "proof_flash_adapter_geometry_and_checked_addr_overflow_fencing"),
@@ -76,9 +83,21 @@ ALLOY_TO_KANI_PAIRING: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
-# Negative anti-vacuity mutants: at least 1 killed mutant per safety assertion (8/8 checks covered).
+# Negative anti-vacuity mutants: at least 1 killed mutant per safety assertion (all checks covered).
 # Each entry: (mutant_name, target_assertion, old_snippet, new_snippet)
 NEGATIVE_MUTANTS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "accept_mixed_generation",
+        "CompleteCheckpoint",
+        "CheckpointBank.required in CheckpointBank.validRecord.(CheckpointBank.published)",
+        "CheckpointBank.required in CheckpointBank.validRecord.Stamp",
+    ),
+    (
+        "accept_partial_schema",
+        "CompleteCheckpoint",
+        "CheckpointBank.required in CheckpointBank.validRecord.(CheckpointBank.published)",
+        "some CheckpointBank.required & CheckpointBank.validRecord.(CheckpointBank.published)",
+    ),
     (
         "remove_golden_erase_guard",
         "GoldenNeverErased",
@@ -283,7 +302,17 @@ def check_rust_alloy_sync(als_src: str) -> list[str]:
     if families != {"Nrf5x", "Esp32"}:
         errs.append(f"Alloy SiliconFamily atoms mismatch: got {sorted(families)}")
 
-    if "permit: DeepSleepPermit" not in hal_rs or "fn audit_idle(&self) -> IdleAuditReport" not in hal_rs:
+    handoff_rs = (ROOT / "crates/miser/src/handoff.rs").read_text(encoding="utf-8")
+    runner_rs = (ROOT / "crates/hypnos/src/runner.rs").read_text(encoding="utf-8")
+    if "_permit: DeepSleepPermit" not in handoff_rs or "DeepSleepPermit::try_new(" not in handoff_rs:
+        errs.append("PreparedSleep must retain the checked DeepSleepPermit")
+    if "prepared: PreparedSleep<'_>" not in esp_sleep_rs or "prepared: PreparedShutdown<'_>" not in esp_sleep_rs:
+        errs.append("ESP sleep and latch shutdown must consume their respective preparations")
+    if "prepared: PreparedShutdown<'_>" not in nrf_gpio_rs or "pub fn enter_system_off(" in nrf_gpio_rs:
+        errs.append("System OFF must require consent to loss")
+    if runner_rs.count("access: &WakeAccess<'_>") != 3:
+        errs.append("Every hook execution path needs recovered WakeAccess")
+    if "prepared: PreparedSleep<'_>" not in hal_rs or "fn audit_idle(&self) -> IdleAuditReport" not in hal_rs:
         errs.append("crates/hypnos/src/hal.rs missing DeepSleepExecutor permit/audit_idle contract")
     for fn_name in ("plan_slot_commit", "select_active_slot", "step_boot_streak"):
         if fn_name not in flash_rs:

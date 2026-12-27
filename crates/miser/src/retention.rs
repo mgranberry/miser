@@ -112,6 +112,12 @@ pub trait RtcStorable: Sized {
 
     /// Decode `Self` by streaming payload words `0..Self::PAYLOAD_WORDS` via `read_word`.
     fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError>;
+
+    /// Check semantic validity without retaining a decoded value. Large records
+    /// should share a streaming validator with their decoder to avoid stack copies.
+    fn validate_words(read_word: impl Fn(usize) -> u32) -> Result<(), RetentionError> {
+        Self::decode_from_words(read_word).map(drop)
+    }
 }
 
 /// Index-addressed retained word bank (e.g., `[u32; K]`, `&mut [u32]`, `EspRtcFastWords<K>`).
@@ -247,6 +253,13 @@ impl<const MAGIC: u16> RtcAllocator<MAGIC> {
         let Some(total_words) = T::PAYLOAD_WORDS.checked_add(2) else {
             return Err(RetentionError::BankTooSmall);
         };
+        Ok(RtcSlotHandle {
+            base_word: self.reserve(total_words)?,
+            _ty: PhantomData,
+        })
+    }
+
+    pub(crate) fn reserve(&mut self, total_words: usize) -> Result<u16, RetentionError> {
         let Some(end) = self.next_word.checked_add(total_words) else {
             return Err(RetentionError::BankTooSmall);
         };
@@ -255,10 +268,7 @@ impl<const MAGIC: u16> RtcAllocator<MAGIC> {
         }
         let base_word = self.next_word as u16;
         self.next_word = end;
-        Ok(RtcSlotHandle {
-            base_word,
-            _ty: PhantomData,
-        })
+        Ok(base_word)
     }
 }
 
@@ -379,6 +389,19 @@ impl<T: RtcStorable, const MAGIC: u16> RtcSlotHandle<T, MAGIC> {
     /// Validate header magic/tag/version and streaming rotate-XOR checksum, then decode `T`
     /// directly from `bank` with zero stack scratch.
     pub fn restore<B: RtcWordBank + ?Sized>(&self, bank: &B) -> Result<T, RetentionError> {
+        self.check_frame(bank)?;
+        T::decode_from_words(|i| self.payload(bank, i))
+    }
+
+    pub(crate) fn payload<B: RtcWordBank + ?Sized>(&self, bank: &B, i: usize) -> u32 {
+        assert!(i < T::PAYLOAD_WORDS);
+        bank.read_word(usize::from(self.base_word) + 1 + i)
+    }
+
+    pub(crate) fn check_frame<B: RtcWordBank + ?Sized>(
+        &self,
+        bank: &B,
+    ) -> Result<(), RetentionError> {
         if !T::TAG.is_valid() {
             return Err(RetentionError::InvalidTag);
         }
@@ -408,7 +431,7 @@ impl<T: RtcStorable, const MAGIC: u16> RtcSlotHandle<T, MAGIC> {
             return Err(RetentionError::ChecksumMismatch);
         }
 
-        T::decode_from_words(|idx| bank.read_word(base + 1 + idx))
+        Ok(())
     }
 
     /// Invalidate this slot's header word (`0`) and fence.

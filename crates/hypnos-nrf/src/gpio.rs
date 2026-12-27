@@ -6,8 +6,9 @@ use embassy_nrf::pac;
 use embassy_nrf::pac::gpio::vals::{Dir, Drive, Input as InputBuf, Pull as PacPull, Sense};
 use embassy_nrf::Peri;
 use miser::dormant::{IdleAuditReport, IdleLeakFlags};
-use miser::sleep_lock::{DeepSleepPermit, DeepSleepWakeContext};
-use miser::sleep_plan::{ChargerConfig, PowerLatchMode, SleepHoldPin, SleepPinPlan};
+use miser::handoff::PreparedShutdown;
+use miser::sleep_lock::DeepSleepWakeContext;
+use miser::sleep_plan::{ChargerConfig, PowerLatchMode, SleepHoldPin};
 
 /// Highest valid nRF52840 GPIO number (`P0.00..=P0.31` = `0..=31`, `P1.00..=P1.15` = `32..=47`).
 pub const NRF52840_MAX_PIN: u8 = 47;
@@ -96,7 +97,7 @@ pub fn apply_sleep_hold_pins(holds: &[Option<SleepHoldPin>]) {
 }
 
 /// Release an external power-latch circuit (`HoldPin` or `Dff`) before System OFF.
-pub fn release_power_latch(mode: PowerLatchMode) {
+fn release_power_latch(mode: PowerLatchMode) {
     match mode {
         PowerLatchMode::None => {}
         PowerLatchMode::HoldPin { enable_pin, .. } => {
@@ -171,7 +172,7 @@ pub fn qspi_flash_deep_power_down(
 /// `timer_wake_capable = false`, `autonomous_subsys_awake = false`).
 ///
 /// nRF52840 System OFF stops the LFXO RTC and powers down RAM, so `timer_armed == true`
-/// always causes [`DeepSleepPermit::try_new`] to fail closed with
+/// always causes [`miser::sleep_lock::DeepSleepPermit::try_new`] to fail closed with
 /// `Err(DeepSleepDenyReason::TimerWakeUnsupported)`.
 #[inline]
 pub const fn nrf52840_system_off_context(
@@ -187,27 +188,19 @@ pub const fn nrf52840_system_off_context(
     }
 }
 
-/// Execute a hardware-agnostic [`SleepPinPlan`] and enter nRF52840 System OFF
+/// Execute a hardware-agnostic [`miser::sleep_plan::SleepPinPlan`] and enter nRF52840 System OFF
 /// inside an interrupt-free critical section.
 ///
-/// Type-gated on a [`DeepSleepPermit`] minted from `(&SleepLock, &SleepPinPlan,
-/// nrf52840_system_off_context(...))`. Refuses System OFF and returns immediately if
-/// `permit.timer_armed()` is `true` (nRF52840 System OFF cannot timer-wake), if USB VBUS
-/// is present, or if `plan` has neither an unconditional wake source (`<= 47`) nor a
-/// releasable power latch.
-pub fn enter_system_off_with_plan(
-    permit: DeepSleepPermit,
-    plan: &SleepPinPlan,
-    extra_preserved_pins: &[u8],
-) {
-    if permit.timer_armed() {
-        return;
-    }
+/// Requires consent to RAM loss from every owner. No timer wake on System OFF.
+/// USB presence or an invalid wake configuration aborts before touching pins.
+pub fn enter_system_off_with_plan(prepared: PreparedShutdown<'_>, extra_preserved_pins: &[u8]) {
+    let plan = prepared.plan();
     cortex_m::interrupt::free(|_| {
         if usb_vbus_present()
             || !(plan.has_unconditional_external_wake_up_to(NRF52840_MAX_PIN)
                 || plan.can_release_power_latch())
         {
+            prepared.abort();
             return;
         }
         if let Some(rail) = plan.power_rail {
@@ -221,7 +214,7 @@ pub fn enter_system_off_with_plan(
         }
         release_power_latch(plan.power_latch);
         disconnect_unused_gpio_buffers(plan.retained_pin_mask(extra_preserved_pins));
-        enter_system_off();
+        prepared.enter(|| enter_system_off());
     });
 }
 
@@ -373,7 +366,7 @@ pub fn disable_system_off_ram_retention() {
 }
 
 /// Enter nRF52840 System OFF deep sleep (~0.4 µA with RAM retention disabled). Does not return.
-pub fn enter_system_off() -> ! {
+fn enter_system_off() -> ! {
     disable_system_off_ram_retention();
     embassy_nrf::power::set_system_off();
     loop {

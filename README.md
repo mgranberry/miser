@@ -17,6 +17,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the ownership registry and [`AGENTS
 
 ---
 
+## Sleep integration
+
+See the [sleep and recovery contract](HANDOFF.md) before upgrading. Hypnos wake hooks require recovered `WakeAccess`. Retained sleep consumes `PreparedSleep`. System OFF and latch shutdown consume `PreparedShutdown`. Raw System OFF and latch release helpers are private.
+
 ## Verification Commands
 
 ```bash
@@ -25,10 +29,13 @@ cargo test --workspace
 cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 
+cargo test --workspace --all-features
+python3 tools/verify_alloy.py
+
 # Architecture registry & local markdown link drift gate (root + all 4 crates)
 python3 tools/check_architecture_docs.py
 
-# Bounded CBMC formal verification suite (Layer 0 + Layer 1, 14 harnesses, <30s hard limit)
+# Bounded CBMC formal verification suite (Layer 0 + Layer 1, 27 harnesses, <30s hard limit)
 cargo kani -Z unstable-options -p miser -p hypnos --output-format terse --harness-timeout 30s -j4
 
 # Exhaustive Loom atomic concurrency interleaving suite (AtomicSlotGuard + AtomicWakeQueue)

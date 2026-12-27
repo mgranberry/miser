@@ -7,8 +7,10 @@ use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin, Pull};
 use esp_hal::peripherals::{GPIO, LPWR};
 use miser::dormant::{IdleAuditReport, IdleLeakFlags};
 #[cfg(feature = "rtos")]
-use miser::sleep_plan::SleepPinPlan;
-use miser::sleep_plan::{ChargerConfig, InputPull, PowerLatchMode, SleepHoldPin};
+use miser::handoff::{PreparedShutdown, PreparedSleep};
+#[cfg(feature = "rtos")]
+use miser::sleep_plan::PowerLatchMode;
+use miser::sleep_plan::{ChargerConfig, InputPull, SleepHoldPin};
 
 #[cfg(feature = "rtos")]
 use esp_hal::rtc_cntl::{
@@ -57,6 +59,9 @@ pub enum EspDeepSleepError {
     /// wakeup source succeeded (e.g., `wake_btn` was `None` or on a pad without an LP
     /// wakeup path such as `GPIO6..=21` on ESP32-C3).
     UnwakeableDeepSleep,
+    CheckpointFailed,
+    MissingLatch,
+    TimerOutOfRange,
 }
 
 /// Convert hardware-agnostic [`InputPull`] to `esp_hal::gpio::Pull`.
@@ -260,7 +265,8 @@ pub fn apply_sleep_hold_pins(holds: &[Option<SleepHoldPin>]) {
 }
 
 /// Release an external power-latch circuit (`HoldPin` or `Dff`) before deep sleep.
-pub fn release_power_latch(mode: PowerLatchMode) {
+#[cfg(feature = "rtos")]
+fn release_power_latch(mode: PowerLatchMode) {
     match mode {
         PowerLatchMode::None => {}
         PowerLatchMode::HoldPin { enable_pin, .. } => {
@@ -406,48 +412,58 @@ pub fn park_pin_low<'d>(pin: impl OutputPin + 'd) -> Output<'d> {
     out
 }
 
-/// Release a power latch with pad-hold, apply [`SleepPinPlan`], and enter deep sleep.
+/// Release a power latch with pad-hold, apply [`miser::sleep_plan::SleepPinPlan`], and enter deep sleep.
 #[cfg(feature = "rtos")]
 pub fn power_off_latch<'d>(
     mut latch: Option<Output<'d>>,
     mut wake_btn: Option<Input<'d>>,
-    plan: &SleepPinPlan,
+    prepared: PreparedShutdown<'_>,
     extra_hold_pins: &[u8],
     mut deep_sleep: DeepSleep,
-) -> ! {
-    if let Some(rail) = plan.power_rail {
-        drive_pin_level(rail.pin, rail.active_low);
-        set_pin_pad_hold(rail.pin, true);
+) -> Result<core::convert::Infallible, EspDeepSleepError> {
+    let plan = prepared.plan();
+    if !plan.can_release_power_latch()
+        || (matches!(plan.power_latch, PowerLatchMode::HoldPin { .. }) && latch.is_none())
+    {
+        prepared.abort();
+        return Err(EspDeepSleepError::MissingLatch);
     }
-    apply_sleep_hold_pins(plan.sleep_holds());
-    for &pin in extra_hold_pins {
-        set_pin_pad_hold(pin, true);
-    }
+    match prepared.enter(|| {
+        if let Some(rail) = plan.power_rail {
+            drive_pin_level(rail.pin, rail.active_low);
+            set_pin_pad_hold(rail.pin, true);
+        }
+        apply_sleep_hold_pins(plan.sleep_holds());
+        for &pin in extra_hold_pins {
+            set_pin_pad_hold(pin, true);
+        }
 
-    if let Some(latch) = latch.as_mut() {
-        latch.set_pad_hold(false);
-        latch.set_low();
-        latch.set_pad_hold(true);
-    }
-    if matches!(plan.power_latch, PowerLatchMode::Dff { .. }) {
-        release_power_latch(plan.power_latch);
-    }
+        if let Some(latch) = latch.as_mut() {
+            latch.set_pad_hold(false);
+            latch.set_low();
+            latch.set_pad_hold(true);
+        }
+        if matches!(plan.power_latch, PowerLatchMode::Dff { .. }) {
+            release_power_latch(plan.power_latch);
+        }
 
-    if let Some(wake_btn) = wake_btn.as_mut() {
-        wake_btn.listen(Event::LowLevel);
-        let _ = wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
-    }
+        if let Some(wake_btn) = wake_btn.as_mut() {
+            wake_btn.listen(Event::LowLevel);
+            let _ =
+                wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
+        }
 
-    deep_sleep.deep_sleep();
+        deep_sleep.deep_sleep()
+    }) {}
 }
 
 /// Hold `latch`, `sd_cs`, `plan.sleep_holds()`, and `extra_hold_pins` across deep sleep,
 /// keeping `RTC_FAST` powered (`rtc_fastmem_pd_en = false`), and enter timed deep sleep
-/// with sub-second `sleep_ms: Option<u64>` precision.
+/// using the nonzero millisecond delay bound to the preparation.
 ///
 /// Arms and verifies `wake_btn` (low-power wakeup path) **before** mutating any rail,
 /// sleep-hold, latch, or SD-CS pin or consuming `deep_sleep`. Fails closed with
-/// `Err(EspDeepSleepError::UnwakeableDeepSleep)` if `sleep_ms` is `None` (or `Some(0)`)
+/// `Err(EspDeepSleepError::UnwakeableDeepSleep)` if the preparation has no timer
 /// and `wake_btn` could not be armed as a deep-sleep wakeup source (note: `plan.wake_inputs`
 /// and `plan.has_analog_wake` are not armed by this function and therefore do not satisfy
 /// the wakeability gate).
@@ -456,12 +472,21 @@ pub fn enter_timed_deep_sleep<'d>(
     mut latch: Option<Output<'d>>,
     mut sd_cs: Option<Output<'d>>,
     mut wake_btn: Option<Input<'d>>,
-    plan: &SleepPinPlan,
+    prepared: PreparedSleep<'_>,
     extra_hold_pins: &[u8],
     deep_sleep: DeepSleep,
-    sleep_ms: Option<u64>,
 ) -> Result<core::convert::Infallible, EspDeepSleepError> {
-    let timer_ms = sleep_ms.filter(|&ms| ms > 0);
+    // HAL instants use wrapping microseconds. A duration outside the
+    // positive half-range compares as a past deadline.
+    let delay = match prepared.wake_after_ms() {
+        None => None,
+        Some(ms) if ms <= (u64::MAX / 2) / 1_000 => Some(Duration::from_millis(ms)),
+        Some(_) => {
+            prepared.abort();
+            return Err(EspDeepSleepError::TimerOutOfRange);
+        }
+    };
+    let plan = prepared.plan();
     let external_wake_armed = if let Some(wake_btn) = wake_btn.as_mut() {
         wake_btn.listen(Event::LowLevel);
         wake_btn
@@ -470,38 +495,42 @@ pub fn enter_timed_deep_sleep<'d>(
     } else {
         false
     };
-    if timer_ms.is_none() && !external_wake_armed {
+    if delay.is_none() && !external_wake_armed {
+        prepared.abort();
         return Err(EspDeepSleepError::UnwakeableDeepSleep);
     }
+    prepared
+        .enter(|| {
+            if let Some(rail) = plan.power_rail {
+                drive_pin_level(rail.pin, rail.active_low);
+                set_pin_pad_hold(rail.pin, true);
+            }
+            apply_sleep_hold_pins(plan.sleep_holds());
+            if let Some(latch) = latch.as_mut() {
+                latch.set_high();
+                latch.set_pad_hold(true);
+            }
+            if let Some(sd_cs) = sd_cs.as_mut() {
+                sd_cs.set_high();
+                sd_cs.set_pad_hold(true);
+            }
+            for &pin in extra_hold_pins {
+                set_pin_pad_hold(pin, true);
+            }
 
-    if let Some(rail) = plan.power_rail {
-        drive_pin_level(rail.pin, rail.active_low);
-        set_pin_pad_hold(rail.pin, true);
-    }
-    apply_sleep_hold_pins(plan.sleep_holds());
-    if let Some(latch) = latch.as_mut() {
-        latch.set_high();
-        latch.set_pad_hold(true);
-    }
-    if let Some(sd_cs) = sd_cs.as_mut() {
-        sd_cs.set_high();
-        sd_cs.set_pad_hold(true);
-    }
-    for &pin in extra_hold_pins {
-        set_pin_pad_hold(pin, true);
-    }
-
-    // SAFETY: `DeepSleep` owns `LPWR<'static>`; consuming it immediately before
-    // `lpwr.sleep_deep(...)` (`-> !`) does not alias any concurrent `LowPower` user.
-    let _ = deep_sleep;
-    let mut lpwr = LowPower::new(unsafe { LPWR::steal() });
-    if let Some(ms) = timer_ms {
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        lpwr.set_wakeup_deadline(deadline);
-    }
-    let mut sleep_cfg = RtcSleepConfig::deep();
-    sleep_cfg.set_rtc_fastmem_pd_en(false);
-    lpwr.sleep_deep(sleep_cfg)
+            // SAFETY: `DeepSleep` owns `LPWR<'static>`; consuming it immediately before
+            // `lpwr.sleep_deep(...)` (`-> !`) does not alias any concurrent `LowPower` user.
+            let _ = deep_sleep;
+            let mut lpwr = LowPower::new(unsafe { LPWR::steal() });
+            if let Some(duration) = delay {
+                let deadline = Instant::now() + duration;
+                lpwr.set_wakeup_deadline(deadline);
+            }
+            let mut sleep_cfg = RtcSleepConfig::deep();
+            sleep_cfg.set_rtc_fastmem_pd_en(false);
+            lpwr.sleep_deep(sleep_cfg)
+        })
+        .map_err(|_| EspDeepSleepError::CheckpointFailed)
 }
 
 /// Trigger an immediate SoC software reset.

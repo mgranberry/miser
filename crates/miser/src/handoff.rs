@@ -1,0 +1,365 @@
+//! One-shot handoff across a reset boundary. Reserve a dedicated bank. Its first
+//! word stays invalid during normal operation and until the terminal sleep call.
+//! The board supplies the reset cause and a conservative RTC time in milliseconds.
+//! A clock epoch must change on any discontinuity, including counter wrap.
+//! Use Unknown if the board cannot establish continuity.
+//!
+//! The bank must provide exclusive, ordered, durable word writes. Checksums detect
+//! accidental corruption. They do not authenticate storage or prevent replay of a
+//! whole bank by an external writer.
+
+use crate::dormant::IdleAuditReport;
+use crate::retention::{RetentionError, RtcStorable, RtcWordBank};
+use crate::sleep_lock::{DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, SleepLock};
+use crate::sleep_plan::SleepPinPlan;
+use core::convert::Infallible;
+use core::num::NonZeroU64;
+
+mod bank;
+mod records;
+pub use records::{Obligations, Record};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    Unknown,
+    Sample { epoch: u32, ms: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Boot {
+    Reset,
+    DeepSleep(Clock),
+}
+
+/// Only available by reference while applying a validated checkpoint.
+///
+/// ```compile_fail
+/// let fake = miser::handoff::Elapsed(60_000);
+/// ```
+/// ```
+/// fn credit(elapsed: &miser::handoff::Elapsed) -> u64 { elapsed.millis() }
+/// ```
+#[derive(Debug)]
+pub struct Elapsed(u64);
+impl Elapsed {
+    pub const fn millis(&self) -> u64 {
+        self.0
+    }
+
+    fn between(saved: Clock, wake: Clock) -> Option<Self> {
+        match (saved, wake) {
+            (
+                Clock::Sample {
+                    epoch: a,
+                    ms: start,
+                },
+                Clock::Sample { epoch: b, ms: end },
+            ) if a == b => end.checked_sub(start).map(Self),
+            _ => None,
+        }
+    }
+}
+
+/// No time evidence still preserves the record. Lost requires conservative recovery.
+pub enum Recovery<'a, T: RtcStorable> {
+    Lost,
+    Retained {
+        record: Record<'a, T>,
+        elapsed: Option<&'a Elapsed>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Denied(DeepSleepDenyReason),
+    Storage(RetentionError),
+    Busy,
+    LossForbidden,
+    RecoveryBlocked,
+    InvalidPlan,
+    IdleLeak(IdleAuditReport),
+}
+impl From<RetentionError> for Error {
+    fn from(value: RetentionError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+/// One mandatory owner. Supply a tuple in fixed schema order with unique tags.
+/// Recovery must replace stale volatile state and tolerate another reset at any point.
+/// A recovery error withholds Ready. A retry receives Lost for every record.
+pub trait SleepObligation {
+    type Record: RtcStorable;
+    fn checkpoint(&self) -> Result<&Self::Record, Error>;
+    fn recover(&mut self, state: Recovery<'_, Self::Record>) -> Result<(), Error>;
+    /// Explicit consent for a shutdown that destroys this record.
+    fn allow_shutdown(&self) -> Result<(), Error> {
+        Err(Error::LossForbidden)
+    }
+}
+
+/// A runner may execute only during an awake borrow of the recovered device.
+///
+/// ```compile_fail
+/// use miser::{handoff::WakeAccess, sleep_lock::SleepLock};
+/// let lock = SleepLock::new();
+/// let forged = WakeAccess { lock: &lock };
+/// ```
+/// ```
+/// use miser::handoff::{Obligations, Ready};
+/// fn awake<S: Obligations>(ready: &mut Ready<'_, S>) {
+///     let cycle = ready.awake();
+///     assert!(cycle.access.lock().can_deep_sleep());
+/// }
+/// ```
+#[must_use]
+pub struct WakeAccess<'a> {
+    lock: &'a SleepLock,
+}
+
+impl WakeAccess<'_> {
+    pub fn lock(&self) -> &SleepLock {
+        self.lock
+    }
+}
+
+pub struct Awake<'a, S> {
+    pub access: WakeAccess<'a>,
+    pub owners: &'a mut S,
+}
+
+/// Exclusive access after every mandatory owner has recovered. Keep raw owners
+/// private in the device and expose application entry points through this type.
+/// One exclusive sleep lock from boot through terminal admission. An awake
+/// capability cannot survive into preparation, even with a different plan.
+///
+/// ```compile_fail,E0499
+/// use miser::{handoff::*, sleep_plan::SleepPinPlan, sleep_lock::DeepSleepWakeContext, dormant::IdleAuditReport};
+/// fn overlap<S: Obligations>(r: &mut Ready<'_, S>, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+///     let awake = r.awake();
+///     let _attempt = r.prepare_shutdown(p, c, IdleAuditReport::default());
+///     let _ = awake.access.lock();
+/// }
+/// ```
+/// ```
+/// use miser::{handoff::*, sleep_plan::SleepPinPlan, sleep_lock::DeepSleepWakeContext, dormant::IdleAuditReport};
+/// fn sequential<S: Obligations>(r: &mut Ready<'_, S>, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+///     let awake = r.awake();
+///     let _ = awake.access.lock();
+///     if let Ok(prepared) = r.prepare_shutdown(p, c, IdleAuditReport::default()) {
+///         prepared.abort();
+///     }
+/// }
+/// ```
+#[must_use]
+pub struct Ready<'a, S> {
+    lock: &'a mut SleepLock,
+    owners: &'a mut S,
+    bank: &'a mut dyn RtcWordBank,
+}
+
+impl<'a, S: Obligations> Ready<'a, S> {
+    /// A non-sleep reset consumes any old checkpoint without granting credit.
+    /// A zero-length bank supports only loss recovery and deliberate shutdown.
+    pub fn boot(
+        lock: &'a mut SleepLock,
+        owners: &'a mut S,
+        bank: &'a mut dyn RtcWordBank,
+        cause: Boot,
+    ) -> Result<Self, Error> {
+        let restored = bank::take::<S>(bank, cause)?;
+        match restored {
+            Some(checkpoint) => owners.apply(bank, checkpoint)?,
+            None => owners.lost()?,
+        }
+        Ok(Self { lock, owners, bank })
+    }
+
+    pub fn owners(&mut self) -> &mut S {
+        self.owners
+    }
+
+    /// Split the owner borrow so a mandatory future can use the recovered
+    /// state while Hypnos holds the runner admission witness.
+    pub fn awake<'s>(&'s mut self) -> Awake<'s, S> {
+        Awake {
+            access: WakeAccess { lock: self.lock },
+            owners: self.owners,
+        }
+    }
+
+    /// The terminal borrow freezes the set, sleep lock, pin plan and bank together.
+    ///
+    /// ```compile_fail
+    /// use miser::{handoff::{Clock, Obligations, Ready}, sleep_lock::DeepSleepWakeContext, sleep_plan::SleepPinPlan};
+    /// fn race<S: Obligations>(r: &mut Ready<'_, S>, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+    ///     let tx = r.prepare(p, c, Default::default(), None, Clock::Unknown).unwrap();
+    ///     let _changed = r.owners();
+    ///     tx.abort();
+    /// }
+    /// ```
+    /// ```
+    /// use miser::{handoff::{Clock, Obligations, Ready}, sleep_lock::DeepSleepWakeContext, sleep_plan::SleepPinPlan};
+    /// fn retry<S: Obligations>(r: &mut Ready<'_, S>, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+    ///     let tx = r.prepare(p, c, Default::default(), None, Clock::Unknown).unwrap();
+    ///     tx.abort();
+    ///     let _changed = r.owners();
+    /// }
+    /// ```
+    pub fn prepare<'s>(
+        &'s mut self,
+        plan: &'s SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+        audit: IdleAuditReport,
+        wake_after_ms: Option<NonZeroU64>,
+        clock: Clock,
+    ) -> Result<PreparedSleep<'s>, Error> {
+        if ctx.allow_power_latch_shutdown || ctx.timer_armed != wake_after_ms.is_some() {
+            return Err(Error::InvalidPlan);
+        }
+        let permit = admit(self.lock, plan, ctx, audit)?;
+        bank::stage(self.owners, self.bank, clock)?;
+        Ok(PreparedSleep {
+            bank: self.bank,
+            plan,
+            wake_after_ms,
+            _permit: permit,
+            guard: Guard,
+        })
+    }
+
+    /// Host simulators consume the awake session on success. A refusal
+    /// returns it intact for retry. Re-enter through boot after simulated reset.
+    #[cfg(all(feature = "power-model", not(target_os = "none")))]
+    pub fn simulate_sleep(
+        mut self,
+        plan: &SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+        audit: IdleAuditReport,
+        wake_after_ms: Option<NonZeroU64>,
+        clock: Clock,
+    ) -> Result<(), (Error, Self)> {
+        let result = self
+            .prepare(plan, ctx, audit, wake_after_ms, clock)
+            .and_then(PreparedSleep::publish);
+        result.map_err(|error| (error, self))
+    }
+
+    pub fn prepare_shutdown<'s>(
+        &'s mut self,
+        plan: &'s SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+        audit: IdleAuditReport,
+    ) -> Result<PreparedShutdown<'s>, Error> {
+        if ctx.timer_armed || (plan.can_release_power_latch() && !ctx.allow_power_latch_shutdown) {
+            return Err(Error::InvalidPlan);
+        }
+        let _permit = admit(self.lock, plan, ctx, audit)?;
+        self.owners.shutdown()?;
+        Ok(PreparedShutdown { plan, guard: Guard })
+    }
+}
+
+fn admit(
+    lock: &SleepLock,
+    plan: &SleepPinPlan,
+    ctx: DeepSleepWakeContext,
+    audit: IdleAuditReport,
+) -> Result<DeepSleepPermit, Error> {
+    if !audit.is_clean() {
+        return Err(Error::IdleLeak(audit));
+    }
+    DeepSleepPermit::try_new(lock, plan, ctx).map_err(Error::Denied)
+}
+
+struct Guard;
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        panic!("explicitly enter or abort the prepared transition");
+    }
+}
+
+/// Unpublished until entry. Aborting leaves word zero invalid.
+///
+/// ```compile_fail
+/// use miser::handoff::PreparedSleep;
+/// fn twice(p: PreparedSleep<'_>) { p.abort(); p.abort(); }
+/// ```
+/// ```
+/// use miser::handoff::PreparedSleep;
+/// fn once(p: PreparedSleep<'_>) { p.abort(); }
+/// ```
+#[must_use]
+pub struct PreparedSleep<'a> {
+    bank: &'a mut dyn RtcWordBank,
+    plan: &'a SleepPinPlan,
+    _permit: DeepSleepPermit,
+    wake_after_ms: Option<NonZeroU64>,
+    guard: Guard,
+}
+
+impl<'a> PreparedSleep<'a> {
+    pub fn plan(&self) -> &'a SleepPinPlan {
+        self.plan
+    }
+    pub fn wake_after_ms(&self) -> Option<u64> {
+        self.wake_after_ms.map(NonZeroU64::get)
+    }
+    pub fn abort(self) {
+        self.guard.disarm();
+    }
+
+    fn publish(self) -> Result<(), Error> {
+        self.guard.disarm();
+        bank::publish(self.bank)
+    }
+
+    /// Call after all fallible hardware preflight. The callback must enter
+    /// hardware sleep immediately, with no intervening application work.
+    pub fn enter(self, terminal: impl FnOnce() -> Infallible) -> Result<Infallible, Error> {
+        self.publish().map(|()| terminal())
+    }
+}
+
+/// Consent to lose all records on System OFF or latch shutdown.
+///
+/// ```compile_fail
+/// use miser::handoff::PreparedShutdown;
+/// fn twice(p: PreparedShutdown<'_>) { p.abort(); p.abort(); }
+/// ```
+/// ```
+/// use miser::handoff::PreparedShutdown;
+/// fn once(p: PreparedShutdown<'_>) { p.abort(); }
+/// ```
+#[must_use]
+pub struct PreparedShutdown<'a> {
+    plan: &'a SleepPinPlan,
+    guard: Guard,
+}
+impl<'a> PreparedShutdown<'a> {
+    pub fn plan(&self) -> &'a SleepPinPlan {
+        self.plan
+    }
+    pub fn abort(self) {
+        self.guard.disarm();
+    }
+    pub fn enter(self, terminal: impl FnOnce() -> Infallible) -> Infallible {
+        self.guard.disarm();
+        terminal()
+    }
+}
+
+impl Guard {
+    fn disarm(self) {
+        #[cfg(any(test, debug_assertions, kani))]
+        core::mem::forget(self);
+    }
+}
+
+#[cfg(any(kani, all(test, not(loom))))]
+mod fixture;
+#[cfg(kani)]
+mod proofs;
+#[cfg(all(test, not(loom)))]
+mod tests;

@@ -24,6 +24,15 @@ use miser::wake_hooks::{HookSpec, WakePhase};
 use crate::claim::SharedClaimWindow;
 use crate::flash::{AsyncNorFlashAdapter, AsyncPersistentConfigStore, SyncNorFlashAdapter};
 use crate::runner::HypnosRunner;
+use miser::handoff::{Boot, Ready};
+use miser::rtc_margin::{Confidence, Coverage, RtcMarginEstimator, RtcPolicy};
+
+fn boot_records() -> (RtcMarginEstimator,) {
+    (RtcMarginEstimator::new(RtcPolicy {
+        coverage: Coverage::P99,
+        confidence: Confidence::C95,
+    }),)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MockErr;
@@ -182,10 +191,15 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
         max_overruns: 2,
     }));
 
-    let lock = SleepLock::new();
+    let mut lock = SleepLock::new();
+    let mut records = boot_records();
+    let mut bank = [];
+    let mut ready = Ready::boot(&mut lock, &mut records, &mut bank, Boot::Reset).unwrap();
+    let awake = ready.awake();
+    let lock = awake.access.lock();
     let mut ran = std::vec::Vec::new();
     let report = block_on(runner.run_forced_wake(
-        &lock,
+        &awake.access,
         Some(Instant::now() + Duration::from_secs(10)),
         0,
         async { 42u32 },
@@ -206,7 +220,7 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
     // Tight deadline defers non-exempt post-wake hooks cleanly while keeping lock released.
     runner.defer(1);
     let report2 = block_on(runner.run_forced_wake(
-        &lock,
+        &awake.access,
         Some(Instant::now() + Duration::from_micros(500)),
         0,
         async { 7u32 },
@@ -219,7 +233,7 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
 
     // Dropping an in-flight forced wake future still releases SleepLock.
     let mut fut = std::boxed::Box::pin(runner.run_forced_wake(
-        &lock,
+        &awake.access,
         None,
         0,
         core::future::pending::<()>(),
@@ -233,7 +247,7 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
     assert!(lock.can_light_sleep() && lock.can_deep_sleep());
 
     assert!(block_on(HypnosRunner::<4>::wait_for_deep_sleep_window(
-        &lock,
+        lock,
         Duration::from_millis(5),
     )));
 }
@@ -589,7 +603,7 @@ fn sync_and_async_config_stores_stay_in_lockstep_across_every_torn_cut_and_crash
 
 #[test]
 fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_release_lock() {
-    let lock = SleepLock::new();
+    let mut lock = SleepLock::new();
     let mut runner = HypnosRunner::<4>::new(20_000, 1_000);
     // Hook 1: periodic maintenance hook (e.g. RC cal) due every 15 ms, needs 5 ms headroom.
     assert!(runner.register(HookSpec {
@@ -613,11 +627,16 @@ fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_relea
     }));
     assert!(runner.defer(2));
 
+    let mut records = boot_records();
+    let mut bank = [];
+    let mut ready = Ready::boot(&mut lock, &mut records, &mut bank, Boot::Reset).unwrap();
+    let awake = ready.awake();
+    let lock = awake.access.lock();
     // 1. Direct standalone wake with tight 10 ms deadline: hook 1 runs, hook 2 defers.
     let mut ran = std::vec::Vec::new();
     let tight_deadline = Instant::now() + Duration::from_millis(10);
     let rep = block_on(
-        runner.run_standalone_due(&lock, Some(tight_deadline), 0, |id| {
+        runner.run_standalone_due(&awake.access, Some(tight_deadline), 0, |id| {
             ran.push(id);
             async { true }
         }),
@@ -630,11 +649,14 @@ fn hypnos_runner_standalone_due_and_sleep_and_service_respect_headroom_and_relea
     // 2. sleep_and_service_until over 40 ms: services hook 1 early without busy-spinning.
     let mut serviced = std::vec::Vec::new();
     let deadline = Instant::now() + Duration::from_millis(40);
-    let (exec_cnt, _def_cnt) = block_on(runner.sleep_and_service_until(&lock, deadline, 0, |id| {
-        serviced.push(id);
-        async { true }
-    }))
-    .expect("sleep_and_service_until");
+    let (exec_cnt, _def_cnt) =
+        block_on(
+            runner.sleep_and_service_until(&awake.access, deadline, 0, |id| {
+                serviced.push(id);
+                async { true }
+            }),
+        )
+        .expect("sleep_and_service_until");
     assert!(exec_cnt >= 1, "expected at least one early standalone wake");
     assert!(serviced.contains(&1));
     assert!(Instant::now() >= deadline);
