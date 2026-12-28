@@ -33,6 +33,7 @@ pub mod rtc_margin;
 pub mod sleep_lock;
 pub mod sleep_plan;
 pub mod storage;
+pub mod timer;
 pub mod tlv;
 pub mod wake_hooks;
 

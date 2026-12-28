@@ -8,6 +8,8 @@ Follows the [workspace guardrails](AGENTS.md#2-anti-apotheosis--self-maintaining
 
 ## Ownership & Responsibility Registry
 
+`miser::timer::ObligationTimer` owns volatile deadline replacement, retry after queue rejection, and single-fire fencing. The caller supplies monotonic milliseconds and host acceptance. Payload handoffs delegate callback identity to the destination. The timer does not persist across reset. See `proof_timer_handoff_and_fence` for rejection and stale callback coverage.
+
 | Layer | Workspace Crate | Authoritative Docs | Safety & Dependency Boundary | Primary Downstream Consumers |
 | --- | --- | --- | --- | --- |
 | Layer 0 | `crates/miser` | [`crates/miser/ARCHITECTURE.md`](crates/miser/ARCHITECTURE.md) | `#![no_std]`, `#![forbid(unsafe_code)]`, zero dependencies | `hypnos`, `hypnos-nrf`, `hypnos-esp`, `rodie/crates/od-device`, `lora-mesh/crates/meshanthrope-device`, `lora-mesh/crates/mesh-sim` |
