@@ -839,8 +839,7 @@ fn proof_hyp11_clamped_residual_guard_retention() {
 /// `observe_anchor_sync` verified against an independent divider-free multiplication oracle,
 /// plus monotonic `next_slot_ms` application for `CalibratedRc`.
 #[kani::proof]
-#[kani::unwind(22)]
-#[kani::solver(kissat)]
+#[kani::unwind(2)]
 fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     use crate::clocks::ClockQualityTier;
     use crate::math::PPM_SCALE;
@@ -995,10 +994,10 @@ fn proof_hyp11_peer_chirp_ppm_trim_bounds() {
     );
 }
 
-/// Proof #43a (HYP-11): Multi-sample equal-tier peer chirps preserve a populated
-/// positive `ppm_trim` (`+4_000 ppm`) against the active trimmed lattice.
+/// Proof #43a (HYP-11): Multi-sample equal-tier peer chirps preserve a peer-learned
+/// positive `ppm_trim` (`+4_000 ppm`) across symbolic jitter on both chirps.
 #[kani::proof]
-#[kani::unwind(22)]
+#[kani::unwind(2)]
 fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhasePullOutcome, PhaseSource, RetainedSlotSchedule};
@@ -1016,18 +1015,26 @@ fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
         PhaseSource::AuthoritativeAnchor,
     );
     let peer_eq = NonZeroU32::new(1).unwrap();
-    assert!(sched.observe_anchor_sync(10_000, 10_000, 0) == Ok(0));
-    assert!(sched.observe_anchor_sync(11_004, 11_000, 0) == Ok(4_000));
-    assert!(sched.ppm_trim() == 4_000);
+    let peer_hi = NonZeroU32::new(2).unwrap();
+    let _ = sched.resync_from_peer_sample(peer_hi, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let _ = sched.resync_from_peer_sample(peer_hi, 11_004, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let learned = sched.ppm_trim();
+    assert!(learned == 4_000);
 
-    // Two consecutive equal-tier chirps (first concrete, second symbolic jitter)
-    // must preserve populated positive `ppm_trim`.
+    // Two consecutive equal-tier chirps with symbolic jitter must preserve `ppm_trim`.
+    let j1: u8 = kani::any::<u8>() & 0x0F;
     let j2: u8 = kani::any::<u8>() & 0x0F;
-    let out1 =
-        sched.resync_from_peer_sample(peer_eq, 12_005, 0, 0, ClockQualityTier::CalibratedRc, 15);
+    let out1 = sched.resync_from_peer_sample(
+        peer_eq,
+        12_000 + u64::from(j1),
+        0,
+        0,
+        ClockQualityTier::CalibratedRc,
+        15,
+    );
     let out2 = sched.resync_from_peer_sample(
         peer_eq,
-        13_004 + u64::from(j2),
+        13_000 + u64::from(j2),
         0,
         0,
         ClockQualityTier::CalibratedRc,
@@ -1035,14 +1042,14 @@ fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
     );
     assert!(matches!(out1, PhasePullOutcome::Applied { .. }));
     assert!(matches!(out2, PhasePullOutcome::Applied { .. }));
-    assert!(sched.ppm_trim() == 4_000);
+    assert!(sched.ppm_trim() == learned);
     kani::cover!(true, "equal-tier preserves positive populated ppm_trim");
 }
 
-/// Proof #43c (HYP-11): Multi-sample equal-tier peer chirps preserve a populated
-/// negative `ppm_trim` (`-4_000 ppm`) against the active trimmed lattice.
+/// Proof #43c (HYP-11): Multi-sample equal-tier peer chirps preserve a peer-learned
+/// negative `ppm_trim` (`-4_000 ppm`) across symbolic jitter on both chirps.
 #[kani::proof]
-#[kani::unwind(22)]
+#[kani::unwind(2)]
 fn proof_hyp11_equal_tier_preserves_negative_ppm_trim() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhasePullOutcome, PhaseSource, RetainedSlotSchedule};
@@ -1060,18 +1067,26 @@ fn proof_hyp11_equal_tier_preserves_negative_ppm_trim() {
         PhaseSource::AuthoritativeAnchor,
     );
     let peer_eq = NonZeroU32::new(1).unwrap();
-    assert!(sched.observe_anchor_sync(10_000, 10_000, 0) == Ok(0));
-    assert!(sched.observe_anchor_sync(10_996, 11_000, 0) == Ok(-4_000));
-    assert!(sched.ppm_trim() == -4_000);
+    let peer_hi = NonZeroU32::new(2).unwrap();
+    let _ = sched.resync_from_peer_sample(peer_hi, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let _ = sched.resync_from_peer_sample(peer_hi, 10_996, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let learned = sched.ppm_trim();
+    assert!(learned == -4_000);
 
-    // Two consecutive equal-tier chirps (first concrete, second symbolic jitter)
-    // must preserve populated negative `ppm_trim`.
+    // Two consecutive equal-tier chirps with symbolic jitter must preserve `ppm_trim`.
+    let j1: u8 = kani::any::<u8>() & 0x0F;
     let j2: u8 = kani::any::<u8>() & 0x0F;
-    let out1 =
-        sched.resync_from_peer_sample(peer_eq, 11_995, 0, 0, ClockQualityTier::CalibratedRc, 15);
+    let out1 = sched.resync_from_peer_sample(
+        peer_eq,
+        12_000 + u64::from(j1),
+        0,
+        0,
+        ClockQualityTier::CalibratedRc,
+        15,
+    );
     let out2 = sched.resync_from_peer_sample(
         peer_eq,
-        12_984 + u64::from(j2),
+        13_000 + u64::from(j2),
         0,
         0,
         ClockQualityTier::CalibratedRc,
@@ -1079,7 +1094,7 @@ fn proof_hyp11_equal_tier_preserves_negative_ppm_trim() {
     );
     assert!(matches!(out1, PhasePullOutcome::Applied { .. }));
     assert!(matches!(out2, PhasePullOutcome::Applied { .. }));
-    assert!(sched.ppm_trim() == -4_000);
+    assert!(sched.ppm_trim() == learned);
     kani::cover!(true, "equal-tier preserves negative populated ppm_trim");
 }
 

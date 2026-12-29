@@ -274,8 +274,9 @@ pub trait EntropySource {
 /// and returns `Err(...)`. Health faults stay latched until [`Self::reset_health`]
 /// is explicitly invoked after hardware recovery.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use miser::crypto::{HealthCheckedEntropy, HealthTestConfig, RawEntropySource};
+/// #[derive(Clone)]
 /// struct DummyTrng;
 /// impl RawEntropySource for DummyTrng {
 ///     type Error = ();
@@ -528,8 +529,9 @@ impl<E> CryptoKatError<E> {
 /// let _ = unverified.engine();
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use miser::crypto::UnverifiedCrypto;
+/// #[derive(Clone)]
 /// struct MockEngine;
 /// fn require_clone<T: Clone>(_: T) {}
 /// let unverified = UnverifiedCrypto::new(MockEngine);
@@ -594,6 +596,7 @@ impl<E> UnverifiedCrypto<E> {
 ///
 /// ```compile_fail,E0277
 /// use miser::crypto::{CryptoSelfTest, UnverifiedCrypto, VerifiedCrypto};
+/// #[derive(Clone)]
 /// struct MockEngine;
 /// impl CryptoSelfTest for MockEngine {
 ///     type Error = ();

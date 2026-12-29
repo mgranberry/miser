@@ -308,38 +308,49 @@ fn proof_sleep_pin_planner_polarity_leases_and_no_button_contention() {
 }
 
 #[derive(PartialEq, Eq)]
-struct MockKaniBus {
-    hw: [u8; 2],
+struct MockKaniBus<'a> {
+    hw: &'a core::cell::Cell<[u8; 2]>,
     fail_plan: [bool; 8],
+    latch_on_fail: [bool; 8],
     step: usize,
 }
 
-impl crate::spi_cs::ExpanderBus for MockKaniBus {
+impl crate::spi_cs::ExpanderBus for MockKaniBus<'_> {
     type Error = u8;
 
     fn write_port(&mut self, port: usize, value: u8) -> Result<(), u8> {
         let idx = self.step;
         self.step += 1;
         if idx < self.fail_plan.len() && self.fail_plan[idx] {
+            if self.latch_on_fail[idx] {
+                let mut cur = self.hw.get();
+                cur[port] = value;
+                self.hw.set(cur);
+            }
             return Err(0xE1);
         }
-        self.hw[port] = value;
+        let mut cur = self.hw.get();
+        cur[port] = value;
+        self.hw.set(cur);
         Ok(())
     }
 }
 
 /// Proof #4: `ExpanderShadow<B, 2>` + `SharedSpiCsGuard` all-CS-high init invariant,
 /// single-CS mutual exclusion, CS-pin protection in `set_pin`, ambiguous acquire-I2C
-/// `BusFault` latching, and fail-closed release-I2C fault + recovery.
+/// `BusFault` latching (including post-latch LOW before I2C error), and fail-closed
+/// release-I2C fault + recovery.
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
     use crate::spi_cs::{CsError, ExpanderError, ExpanderPin, ExpanderShadow};
+    use core::cell::Cell;
 
     let init_out: [u8; 2] = kani::any();
     let fail_init: bool = kani::any();
     let fail_set: bool = kani::any();
     let fail_acq1: bool = kani::any();
+    let latch_acq_fault: bool = kani::any();
     let fail_rel1: bool = kani::any();
     let fail_rec: bool = kani::any();
 
@@ -358,12 +369,13 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
     //   step 0: init port 0 (fails iff fail_init)
     //   step 1: init port 1
     //   step 2: set_pin(led_pin, true) (fails iff fail_set)
-    //   step 3: acquire_cs(ex_lora_cs) (fails iff fail_acq1)
+    //   step 3: acquire_cs(ex_lora_cs) (fails iff fail_acq1; may physically latch LOW before Err)
     //   step 4: if fail_acq1 -> recover_all_cs_high (fails iff fail_rec)
     //           else -> release(ex_lora_cs) (fails iff fail_rel1)
     //   step 5: if !fail_acq1 && fail_rel1 -> recover_all_cs_high (fails iff fail_rec)
+    let hw = Cell::new([0u8; 2]);
     let bus = MockKaniBus {
-        hw: [0; 2],
+        hw: &hw,
         fail_plan: [
             fail_init,
             false,
@@ -371,6 +383,16 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
             fail_acq1,
             if fail_acq1 { fail_rec } else { fail_rel1 },
             fail_rec,
+            false,
+            false,
+        ],
+        latch_on_fail: [
+            false,
+            false,
+            false,
+            latch_acq_fault,
+            false,
+            false,
             false,
             false,
         ],
@@ -387,20 +409,20 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
     };
 
     // Invariant 1: All CS bits HIGH in both hardware and shadow after init.
-    assert!(shadow.shadow_port(0) == Some(shadow.bus().hw[0]));
-    assert!(shadow.shadow_port(1) == Some(shadow.bus().hw[1]));
-    assert!((shadow.bus().hw[0] & cs_mask[0]) == cs_mask[0]);
+    assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
+    assert!(shadow.shadow_port(1) == Some(hw.get()[1]));
+    assert!((hw.get()[0] & cs_mask[0]) == cs_mask[0]);
 
     // Invariant 2: set_pin cannot touch CS bits.
-    let before_hw = shadow.bus().hw;
+    let before_hw = hw.get();
     assert!(shadow.set_pin(ex_lora_cs, false) == Err(ExpanderError::CsPinRequiresGuard));
-    assert!(shadow.bus().hw == before_hw);
-    assert!(shadow.shadow_port(0) == Some(shadow.bus().hw[0]));
+    assert!(hw.get() == before_hw);
+    assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
 
     // Invariant 3: set_pin on non-CS pin rolls back cleanly on I2C error.
     let set_res = shadow.set_pin(led_pin, true);
-    assert!(shadow.shadow_port(0) == Some(shadow.bus().hw[0]));
-    assert!(shadow.shadow_port(1) == Some(shadow.bus().hw[1]));
+    assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
+    assert!(shadow.shadow_port(1) == Some(hw.get()[1]));
     if fail_set {
         assert!(set_res == Err(ExpanderError::Bus(0xE1)));
         kani::cover!(true, "set_pin I2C error leaves shadow synced with hw");
@@ -408,14 +430,18 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
         assert!(set_res == Ok(()));
     }
 
-    // Invariant 4: ambiguous acquire_cs I2C failure latches BusFault (blocking
-    // subsequent acquire_cs AND set_pin until recover_all_cs_high succeeds).
+    // Invariant 4: acquire_cs asserts only the requested CS bit LOW while active,
+    // and ambiguous acquire_cs I2C failure (whether or not the expander physically
+    // latched CS LOW before reporting Err) latches BusFault, blocking subsequent
+    // acquire_cs and set_pin until recover_all_cs_high succeeds.
     let mut spi = 0u8;
     let acq_and_rel = match shadow.acquire_cs(&mut spi, ex_lora_cs) {
         Err(err) => Err(err),
         Ok(guard) => {
             assert!(!fail_acq1);
             // Only EX_LORA_CS is LOW; EX_LCD_CS stays HIGH!
+            assert!((hw.get()[0] & ex_lora_cs.mask()) == 0);
+            assert!((hw.get()[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
             Ok(guard.release())
         }
     };
@@ -424,15 +450,23 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
             assert!(fail_acq1 && err == CsError::Bus(0xE1));
             assert!(shadow.is_faulted());
             assert!(shadow.active_cs().is_none());
+            // Physical EX_LORA_CS is LOW iff the fault occurred after latching.
+            assert!(((hw.get()[0] & ex_lora_cs.mask()) == 0) == latch_acq_fault);
+            assert!((hw.get()[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
             // Both second CS acquisition and set_pin MUST be refused while faulted!
             assert!(matches!(
                 shadow.acquire_cs(&mut spi, ex_lcd_cs),
                 Err(CsError::BusFaulted)
             ));
             assert!(shadow.set_pin(led_pin, false) == Err(ExpanderError::BusFaulted));
+            assert!((hw.get()[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
             kani::cover!(
-                true,
-                "ambiguous acquire_cs I2C error latches BusFault and fences bus"
+                latch_acq_fault,
+                "post-latch acquire_cs I2C error latches BusFault and fences second CS"
+            );
+            kani::cover!(
+                !latch_acq_fault,
+                "pre-latch acquire_cs I2C error latches BusFault and fences second CS"
             );
             let rec_res = shadow.recover_all_cs_high();
             if fail_rec {
@@ -441,29 +475,34 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
             } else {
                 assert!(rec_res == Ok(()));
                 assert!(!shadow.is_faulted());
-                assert!((shadow.bus().hw[0] & cs_mask[0]) == cs_mask[0]);
+                assert!((hw.get()[0] & cs_mask[0]) == cs_mask[0]);
+                assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
+                kani::cover!(
+                    latch_acq_fault,
+                    "recovery restores latched-LOW CS HIGH after ambiguous acquire fault"
+                );
             }
             return;
         }
         Ok(r) => r,
     };
-    assert!(shadow.shadow_port(0) == Some(shadow.bus().hw[0]));
+    assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
     if fail_rel1 {
         assert!(rel_res == Err(0xE1));
         assert!(shadow.is_faulted());
-        assert!((shadow.bus().hw[0] & ex_lora_cs.mask()) == 0);
+        assert!((hw.get()[0] & ex_lora_cs.mask()) == 0);
         // Second CS and set_pin MUST be refused while faulted!
         assert!(matches!(
             shadow.acquire_cs(&mut spi, ex_lcd_cs),
             Err(CsError::BusFaulted)
         ));
         assert!(shadow.set_pin(led_pin, false) == Err(ExpanderError::BusFaulted));
-        assert!((shadow.bus().hw[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
+        assert!((hw.get()[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
         kani::cover!(true, "release I2C failure fences second CS acquisition");
 
         // Recovery restores all CS HIGH iff bus succeeds.
         let rec_res = shadow.recover_all_cs_high();
-        assert!(shadow.shadow_port(0) == Some(shadow.bus().hw[0]));
+        assert!(shadow.shadow_port(0) == Some(hw.get()[0]));
         if fail_rec {
             assert!(rec_res == Err(0xE1));
             assert!(shadow.is_faulted());
@@ -471,13 +510,13 @@ fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
         } else {
             assert!(rec_res == Ok(()));
             assert!(!shadow.is_faulted());
-            assert!((shadow.bus().hw[0] & cs_mask[0]) == cs_mask[0]);
+            assert!((hw.get()[0] & cs_mask[0]) == cs_mask[0]);
             kani::cover!(true, "recovery restores all-CS-high and clears fault");
         }
     } else {
         assert!(rel_res == Ok(()));
         assert!(!shadow.is_faulted());
-        assert!((shadow.bus().hw[0] & cs_mask[0]) == cs_mask[0]);
+        assert!((hw.get()[0] & cs_mask[0]) == cs_mask[0]);
         kani::cover!(true, "normal acquire + release cycle preserves all-CS-high");
     }
 }

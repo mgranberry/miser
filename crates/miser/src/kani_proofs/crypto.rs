@@ -5,7 +5,6 @@
 use crate::crypto::{
     CryptoSelfTest, EntropyError, EntropyHealthError, EntropySource, HealthCheckedEntropy,
     HealthTestConfig, HealthTestConfigError, NistHealthMonitor, RawEntropySource, UnverifiedCrypto,
-    MIN_STARTUP_SAMPLES,
 };
 
 struct SymbolicTrng {
@@ -96,9 +95,9 @@ fn proof_nist_startup_floor_and_pre_startup_gate() {
     assert!(pre_buf[w] == 0);
     kani::cover!(true, "fill_bytes rejected and scrubbed before startup test");
 
-    // 2. Public API MUST reject any sample_count < MIN_STARTUP_SAMPLES (1024).
+    // 2. Public API MUST reject any sample_count < 1024 (independent NIST SP 800-90B §4.3 oracle).
     let short_req: u16 = kani::any();
-    kani::assume(short_req < MIN_STARTUP_SAMPLES);
+    kani::assume(short_req < 1024);
     assert!(
         rng.run_startup_test_samples(short_req)
             == Err(EntropyError::HealthFault(
@@ -107,11 +106,11 @@ fn proof_nist_startup_floor_and_pre_startup_gate() {
     );
     assert!(!rng.is_startup_passed());
     kani::cover!(
-        short_req == MIN_STARTUP_SAMPLES - 1,
+        short_req == 1023,
         "1023-sample startup test rejected by 1024 floor"
     );
 
-    // 3. Completing startup unlocks fill_bytes(); reset_health() re-arms the gate.
+    // 3. Completing startup unlocks fill_bytes().
     assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
     assert!(rng.is_startup_passed());
     let mut post_buf = [0u8; 4];
@@ -119,6 +118,33 @@ fn proof_nist_startup_floor_and_pre_startup_gate() {
     assert!(post_buf[w] == [10, 20, 30, 40][w]);
     kani::cover!(true, "fill_bytes accepted after startup test");
 
+    // 4. A subsequent failing run_startup_test_samples() revokes startup authorization
+    //    and causes fill_bytes() to fail closed with StartupTestNotRun and scrub dest.
+    let rerun_short: u16 = kani::any();
+    kani::assume(rerun_short < 1024);
+    assert!(
+        rng.run_startup_test_samples(rerun_short)
+            == Err(EntropyError::HealthFault(
+                EntropyHealthError::InsufficientStartupSamples
+            ))
+    );
+    assert!(!rng.is_startup_passed());
+    let mut after_failed_rerun: [u8; 4] = kani::any();
+    assert!(
+        rng.fill_bytes(&mut after_failed_rerun)
+            == Err(EntropyError::HealthFault(
+                EntropyHealthError::StartupTestNotRun
+            ))
+    );
+    assert!(after_failed_rerun[w] == 0);
+    kani::cover!(
+        rerun_short == 1023,
+        "failed startup rerun revokes is_startup_passed and blocks fill_bytes"
+    );
+
+    // 5. Re-passing startup re-authorizes output; reset_health() re-arms the gate.
+    assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
+    assert!(rng.is_startup_passed());
     rng.reset_health();
     assert!(!rng.is_startup_passed());
     let mut after_reset: [u8; 4] = kani::any();
