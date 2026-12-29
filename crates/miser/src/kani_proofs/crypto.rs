@@ -63,9 +63,9 @@ impl CryptoSelfTest for SymbolicKatEngine {
 }
 
 /// Proof: SP 800-90B §4.3 startup gate — `fill_bytes()` fails closed with
-/// `StartupTestNotRun` (and scrubs `dest`) before startup completion and after
-/// `reset_health()`, and `run_startup_test_samples` enforces the hard
-/// `MIN_STARTUP_SAMPLES` (1024) floor.
+/// `StartupTestNotRun` (and scrubs `dest`) before startup completion,
+/// `run_startup_test_samples` enforces the hard `MIN_STARTUP_SAMPLES` (1024)
+/// floor, and completing startup unlocks `fill_bytes()`.
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_nist_startup_floor_and_pre_startup_gate() {
@@ -117,8 +117,34 @@ fn proof_nist_startup_floor_and_pre_startup_gate() {
     assert!(rng.fill_bytes(&mut post_buf) == Ok(()));
     assert!(post_buf[w] == [10, 20, 30, 40][w]);
     kani::cover!(true, "fill_bytes accepted after startup test");
+}
 
-    // 4. A subsequent failing run_startup_test_samples() revokes startup authorization
+/// Proof: SP 800-90B §4.3 startup revocation — a failed `run_startup_test_samples`
+/// rerun after startup passed revokes `is_startup_passed` and causes `fill_bytes()`
+/// to fail closed (scrubbing `dest`); re-passing re-authorizes output and
+/// `reset_health()` re-arms `StartupTestNotRun`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_nist_startup_revocation_on_failed_rerun_and_reset() {
+    let Ok(cfg) = HealthTestConfig::new(3, 4, 3) else {
+        panic!("static valid config");
+    };
+    let mut rng = HealthCheckedEntropy::new(
+        SymbolicTrng {
+            startup_remaining: 4,
+            bytes: [10, 20, 30, 40],
+            fail_source: false,
+        },
+        cfg,
+    );
+    let w: usize = kani::any();
+    kani::assume(w < 4);
+
+    // Start in an authorized post-startup state.
+    assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
+    assert!(rng.is_startup_passed());
+
+    // 1. A subsequent failing run_startup_test_samples() revokes startup authorization
     //    and causes fill_bytes() to fail closed with StartupTestNotRun and scrub dest.
     let rerun_short: u16 = kani::any();
     kani::assume(rerun_short < 1024);
@@ -142,7 +168,7 @@ fn proof_nist_startup_floor_and_pre_startup_gate() {
         "failed startup rerun revokes is_startup_passed and blocks fill_bytes"
     );
 
-    // 5. Re-passing startup re-authorizes output; reset_health() re-arms the gate.
+    // 2. Re-passing startup re-authorizes output; reset_health() re-arms the gate.
     assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
     assert!(rng.is_startup_passed());
     rng.reset_health();
