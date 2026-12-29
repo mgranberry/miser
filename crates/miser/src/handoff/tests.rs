@@ -256,6 +256,88 @@ fn clock_and_estimator_share_one_checkpoint_and_consent_to_shutdown() {
         .abort();
 }
 
+#[test]
+fn stateless_ready_enforces_admission_and_publishes_without_bank() {
+    let mut lock = SleepLock::new();
+    let mut ready = Ready::boot_stateless(&mut lock);
+    let plan = SleepPinPlan::empty();
+    let timer = NonZeroU64::new(500);
+
+    // Invalid plan combinations rejected before admit.
+    let mut bad_ctx = ctx();
+    bad_ctx.allow_power_latch_shutdown = true;
+    assert_eq!(
+        ready
+            .prepare(&plan, bad_ctx, IdleAuditReport::default(), timer)
+            .err(),
+        Some(Error::InvalidPlan)
+    );
+    assert_eq!(
+        ready
+            .prepare(&plan, ctx(), IdleAuditReport::default(), None)
+            .err(),
+        Some(Error::InvalidPlan)
+    );
+
+    // Dirty idle audit rejected.
+    let leak = IdleAuditReport::with_raw_detail(crate::dormant::IdleLeakFlags(1), 7);
+    assert_eq!(
+        ready.prepare(&plan, ctx(), leak, timer).err(),
+        Some(Error::IdleLeak(leak))
+    );
+
+    // Unwakeable context is denied by DeepSleepPermit::try_new.
+    assert!(matches!(
+        ready.prepare(
+            &plan,
+            DeepSleepWakeContext::wakeable(0, false, false, false),
+            IdleAuditReport::default(),
+            None
+        ),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        ready.prepare_shutdown(
+            &plan,
+            DeepSleepWakeContext::wakeable(0, false, false, false),
+            IdleAuditReport::default()
+        ),
+        Err(Error::Denied(_))
+    ));
+
+    // Valid stateless deep sleep publishes cleanly with bank == None.
+    let prepared = ready
+        .prepare(&plan, ctx(), IdleAuditReport::default(), timer)
+        .unwrap();
+    assert_eq!(prepared.wake_after_ms(), Some(500));
+    assert_eq!(prepared.publish(), Ok(()));
+
+    // Shutdown rejects armed timer and power-latch without consent, succeeds when valid.
+    assert_eq!(
+        ready
+            .prepare_shutdown(&plan, ctx(), IdleAuditReport::default())
+            .err(),
+        Some(Error::InvalidPlan)
+    );
+    let mut latch_plan = SleepPinPlan::empty();
+    latch_plan.power_latch = crate::sleep_plan::PowerLatchMode::HoldPin {
+        enable_pin: 1,
+        button_pin: None,
+    };
+    let mut shut_ctx = DeepSleepWakeContext::wakeable(1, false, false, false);
+    assert_eq!(
+        ready
+            .prepare_shutdown(&latch_plan, shut_ctx, IdleAuditReport::default())
+            .err(),
+        Some(Error::InvalidPlan)
+    );
+    shut_ctx.allow_power_latch_shutdown = true;
+    ready
+        .prepare_shutdown(&latch_plan, shut_ctx, IdleAuditReport::default())
+        .unwrap()
+        .abort();
+}
+
 #[cfg(all(feature = "power-model", not(target_os = "none")))]
 #[test]
 fn simulator_refusal_preserves_retry_and_success_requires_reboot() {

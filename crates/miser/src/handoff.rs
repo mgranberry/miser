@@ -4,7 +4,8 @@
 //! ## Which primitive should I use?
 //! - **Fold volatile deadlines/leases into a sleep-hold verdict**: [`SleepHold::{Idle, Discardable, HoldWarmSram}`]
 //!   (`join`, `can_deep_sleep`, `blocks_destructive_sleep`) + [`VolatileState::poll_volatile`].
-//! - **Boot-bound RTC handoff & deep-sleep/shutdown gating**: [`Ready::boot`], [`Ready::prepare`],
+//! - **Boot-bound RTC handoff & deep-sleep/shutdown gating**: [`Ready::boot`], [`Ready::boot_stateless`]
+//!   ([`StatelessReady`] for boards with no `miser::handoff` RTC retention obligations), [`Ready::prepare`],
 //!   [`Ready::prepare_shutdown`] with [`SleepObligation`] (`crate::retention::RtcStorable`,
 //!   `crate::sleep_plan::{SleepPinPlan, PowerLatchMode}`, `crate::dormant::IdleAuditReport::default()`).
 //!   For power-latch shutdown, set `ctx.allow_power_latch_shutdown = true` and `ctx.timer_armed = false`.
