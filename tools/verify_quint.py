@@ -284,6 +284,7 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      pulls' = pulls,\n"
         "      lockedSyncs' = lockedSyncs,\n"
         "      lastAnchorTsMs' = 0,\n"
+        "      lastPeerId' = 0,\n"
         "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = 0,\n"
         "      lastCenter' = 0,\n"
@@ -297,6 +298,7 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      pulls' = pulls,\n"
         "      lockedSyncs' = lockedSyncs,\n"
         "      lastAnchorTsMs' = 0,\n"
+        "      lastPeerId' = 0,\n"
         "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = 0,\n"
         "      lastCenter' = 0,\n"
@@ -311,12 +313,12 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "clock_tier_rendezvous",
         "inv_peer_pull_bounded_and_coasting",
         False,
-        "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
+        "  action peerPullHigherFull(peerId: int, peerTier: ClockTier, offsetMs: int): bool = {\n"
         "    val peerSlot = now + offsetMs\n"
         "    val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)\n"
         "    val rawErr = peerSlot - predicted\n"
         "    val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)",
-        "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
+        "  action peerPullHigherFull(peerId: int, peerTier: ClockTier, offsetMs: int): bool = {\n"
         "    val peerSlot = now + offsetMs\n"
         "    val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)\n"
         "    val rawErr = peerSlot - predicted\n"
@@ -332,6 +334,7 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      pulls' = pulls,\n"
         "      lockedSyncs' = if (schedState == SchedLocked) lockedSyncs + 1 else lockedSyncs,\n"
         "      lastAnchorTsMs' = anchorTs,\n"
+        "      lastPeerId' = 0,\n"
         "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = now - JITTER_FLOOR_MS,",
         "      phaseSource' = SrcAuthoritative,\n"
@@ -339,6 +342,7 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      pulls' = pulls,\n"
         "      lockedSyncs' = if (schedState == SchedLocked) lockedSyncs + 1 else lockedSyncs,\n"
         "      lastAnchorTsMs' = anchorTs,\n"
+        "      lastPeerId' = 0,\n"
         "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = now - JITTER_FLOOR_MS,",
     ),

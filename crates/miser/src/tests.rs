@@ -1468,10 +1468,13 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         slot.stash(&mut bank, &reconf).unwrap();
         assert_eq!(slot.restore(&bank).unwrap(), reconf);
     }
-    // Canonical RtcStorable decode rejects non-zero unused words and out-of-range ppm_trim.
+    // Canonical RtcStorable v3 decode rejects non-zero unused words, out-of-range ppm_trim, and v2 headers.
     {
         use crate::retention::{RetentionError, RtcStorable};
-        let mut words = [0u32; 16];
+        use crate::rtc_margin::RTC_SLOT_SCHEDULE_PAYLOAD_WORDS;
+        assert_eq!(RetainedSlotSchedule::VERSION, 3);
+        assert_eq!(RTC_SLOT_SCHEDULE_PAYLOAD_WORDS, 18);
+        let mut words = [0u32; RTC_SLOT_SCHEDULE_PAYLOAD_WORDS];
         for (i, w) in words.iter_mut().enumerate() {
             *w = sched.payload_word(i);
         }
@@ -1504,6 +1507,22 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         assert_eq!(
             RetainedSlotSchedule::decode_from_words(|i| bad_peer_id[i]),
             Err(RetentionError::InvalidPayload)
+        );
+        // 5. last_obs_present == 0 with non-zero last_obs word 16 -> InvalidPayload.
+        let mut bad_obs = words;
+        bad_obs[9] &= !(1 << 19);
+        bad_obs[16] = 123;
+        assert_eq!(
+            RetainedSlotSchedule::decode_from_words(|i| bad_obs[i]),
+            Err(RetentionError::InvalidPayload)
+        );
+        // 6. Legacy v2 slot header rejected with TagOrVersionMismatch (header word 0 bits 8..16 = version).
+        slot.stash(&mut bank, &anchor_trim).unwrap();
+        let mut v2_bank = bank;
+        v2_bank[0] = (v2_bank[0] & !(0xFF << 8)) | (2u32 << 8);
+        assert_eq!(
+            slot.restore(&v2_bank),
+            Err(RetentionError::TagOrVersionMismatch)
         );
     }
 
@@ -1641,6 +1660,101 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
             PhasePullOutcome::StaleTimestamp
         );
         assert_eq!(guard, after_first);
+
+        // Stale anchor sync older than active HigherPeer ref rejected without mutating state.
+        assert_eq!(
+            guard.observe_anchor_sync(10_000, 10_000, 10_000),
+            Err(ScheduleExpired::ClockContinuityLost)
+        );
+        assert_eq!(guard, after_first);
+
+        // Duplicate/out-of-order equal-tier peer observation rejected via last_obs_local_ms watermark.
+        let mut eq_guard = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            5_000,
+            5_000,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        assert!(matches!(
+            eq_guard.resync_from_peer_sample(
+                peer_a,
+                12_020,
+                0,
+                0,
+                ClockQualityTier::CalibratedRc,
+                15,
+            ),
+            PhasePullOutcome::Applied { .. }
+        ));
+        let after_eq = eq_guard;
+        assert_eq!(
+            eq_guard.resync_from_peer_sample(
+                peer_a,
+                12_020,
+                0,
+                0,
+                ClockQualityTier::CalibratedRc,
+                15,
+            ),
+            PhasePullOutcome::StaleTimestamp
+        );
+        assert_eq!(
+            eq_guard.resync_from_peer_sample(
+                peer_b,
+                11_020,
+                0,
+                0,
+                ClockQualityTier::CalibratedRc,
+                15,
+            ),
+            PhasePullOutcome::StaleTimestamp
+        );
+        assert_eq!(eq_guard, after_eq);
+
+        // Negative phase underflow with active +5_000 ppm trim lifts by effective trimmed period (1005 ms),
+        // yielding centers 1004, 2009 (not nominal 999, 2004).
+        let mut underflow_trim = RetainedSlotSchedule::new(
+            2,
+            0,
+            p1000,
+            0,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        assert_eq!(underflow_trim.observe_anchor_sync(0, 0, 0), Ok(0));
+        assert_eq!(
+            underflow_trim.observe_anchor_sync(1_005, 1_000, 0),
+            Ok(5_000)
+        );
+        assert_eq!(underflow_trim.phase_ms(), 0);
+        assert_eq!(underflow_trim.ppm_trim(), 5_000);
+        // Peer chirp at 2_009 is -1 ms from trimmed slot 2 (2 * 1005 = 2010).
+        // Underflow on phase_ms=0 with -1 ms step lifts by effective trimmed period 1005 -> 1004, next 2009!
+        assert_eq!(
+            underflow_trim.resync_from_peer_sample(
+                peer_a,
+                2_009,
+                0,
+                0,
+                ClockQualityTier::Xtal32k,
+                15,
+            ),
+            PhasePullOutcome::Applied {
+                applied_step_ms: -1,
+                residual_error_ms: 0,
+                source: PhaseSource::PeerCoasting,
+            }
+        );
+        assert_eq!(underflow_trim.phase_ms(), 1_004);
+        assert_eq!(underflow_trim.next_slot_ms(1), Some(2_009));
 
         // Positive phase saturation near u64::MAX fails closed with TimestampOverflow without mutation.
         let mut near_max = RetainedSlotSchedule::new(

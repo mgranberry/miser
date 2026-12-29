@@ -3,15 +3,17 @@
 // - Multi-miss deep-sleep slot advance lands on the first usable future slot with
 //   `open_rx >= now`, `open_rx <= center <= close_rx`, `close_rx - open_rx == 2 * guard <= 2 * MAX_GUARD_MS`,
 //   and `center == nextSlotMs(phaseMs, slotsAdvanced, ppmTrim, localTier)`.
-// - Every modeled wake has exactly one enabled outcome (`wakeAdvanceOk` XOR `wakeGuardExceeded`)
-//   evaluated at the exact first eligible future center (`inv_wake_outcome_partition`).
+// - Every modeled wake has exactly one enabled outcome (`wakeAdvanceEnabled` XOR `wakeExpiredEnabled`)
+//   and a unique first eligible future slot (`inv_wake_outcome_partition`).
 // - Drift exceeding `MAX_GUARD_MS` at the first eligible future center or lost clock continuity
 //   (`Clock::Unknown` / epoch mismatch) fails closed to `SchedExpired`.
 // - Clock-tier phase-pull dominance (`Xtal32k > CalibratedRc > UncalibratedRc > Unknown`) ignores
 //   lower/unknown tiers, averages equal tiers, pulls full error on strictly higher tiers clamped to
-//   `±MAX_STEP_MS`, and structurally marks `SrcPeerCoasting` (never `SrcAuthoritative`).
-// - Authoritative anchor sync (`observe_anchor_sync`) learns bounded integer `ppmTrim`
-//   (`±tierPpm(localTier)`), clears residual error, and rebases `phaseMs`.
+//   `±MAX_STEP_MS`, enforces monotonic `lastObsLocalMs` across equal-tier, higher-tier, and anchor
+//   observations, and structurally marks `SrcPeerCoasting` (never `SrcAuthoritative`).
+// - Authoritative anchor sync (`observe_anchor_sync`) and consecutive same-peer higher-tier chirps
+//   learn bounded integer `ppmTrim` (`±tierMaxPpm(localTier)`) with phase rebasing on trim change
+//   and missed-period aliasing rejection (`maxDrift < PERIOD_MS / 4`).
 module clock_tier_rendezvous {
   type ClockTier = TierUnknown | TierUncalRc | TierCalRc | TierXtal32k
   type PhaseSrc = SrcAuthoritative | SrcPeerCoasting
@@ -35,7 +37,7 @@ module clock_tier_rendezvous {
   pure val PPM_SCALE = 1000000
   pure val MIN_FREQ_EST_DT_MS = 1000
   pure val MAX_TIME = 10000
-  pure val MAX_PULLS = 2
+  pure val MAX_PULLS = 3
   pure val MAX_LOCKED_SYNCS = 2
   pure val MAX_EPOCH = 2
 
@@ -50,13 +52,17 @@ module clock_tier_rendezvous {
   var ppmTrim: int
   var ppmTrimSet: bool
   var freqRefKind: FreqRefKind
+  var freqRefPeerId: int
   var freqRefLocalMs: int
   var freqRefAnchorMs: int
+  var lastObsLocalMs: int
+  var lastObsSet: bool
   var clockLost: bool
   var schedState: SchedState
   var pulls: int
   var lockedSyncs: int
   var lastAnchorTsMs: int
+  var lastPeerId: int
   var lastPeerOffsetMs: int
   var lastOpenRx: int
   var lastCenter: int
@@ -72,14 +78,6 @@ module clock_tier_rendezvous {
       | TierUncalRc => 1
       | TierCalRc => 2
       | TierXtal32k => 3
-    }
-
-  pure def tierPpm(t: ClockTier): int =
-    match t {
-      | TierUnknown => 70000
-      | TierUncalRc => 70000
-      | TierCalRc => 5000
-      | TierXtal32k => 50
     }
 
   pure def tierMaxPpm(t: ClockTier): int =
@@ -118,13 +116,23 @@ module clock_tier_rendezvous {
     else if (k == 11) 11 * x
     else 0
 
+  pure def divBySmallPeriods(num: int, periods: int): int =
+    if (periods == 1) num
+    else if (periods == 2) num / 2
+    else if (periods == 3) num / 3
+    else if (periods == 4) num / 4
+    else if (periods == 5) num / 5
+    else if (periods == 6) num / 6
+    else if (periods == 7) num / 7
+    else if (periods == 8) num / 8
+    else if (periods == 9) num / 9
+    else 0
+
   pure def nextSlotMs(phase: int, k: int, trim: int, trimSet: bool, t: ClockTier): int = {
     val effTrim = effectiveSlotPpmTrim(trim, trimSet, t)
     val nominalMs = k * PERIOD_MS
     if (effTrim == 0 or k <= 0) phase + nominalMs
     else {
-      // `PERIOD_MS == 1000` and `PPM_SCALE == 1_000_000`, so
-      // `floor((k * 1000 * |effTrim|) / 1_000_000) == floor((k * |effTrim|) / 1000)`.
       val delta = mulSmallK(k, absInt(effTrim)) / 1000
       if (effTrim > 0) phase + nominalMs + delta
       else if (nominalMs >= delta) phase + nominalMs - delta
@@ -164,9 +172,41 @@ module clock_tier_rendezvous {
     }
   }
 
-  // Exact integer `floor((diff * 1_000_000) / dtAnchor)` for the modeled skew values
-  // (avoids 9 symbolic SMT divisions in Apalache while matching Rust `signed_ppm_clamped` bit-for-bit).
-  pure def signedPpmClamped(dtLocal: int, dtAnchor: int, maxPpm: int): int =
+  pure def wakeAdvanceEnabled(
+    phase: int,
+    syncMs: int,
+    t: ClockTier,
+    residual: int,
+    trim: int,
+    trimSet: bool,
+    nextNow: int,
+    k: int
+  ): bool = {
+    val center = nextSlotMs(phase, k, trim, trimSet, t)
+    val guard = guardAtCenter(center, syncMs, t, residual)
+    isFirstEligibleSlot(phase, syncMs, t, residual, trim, trimSet, nextNow, k)
+      and guard <= MAX_GUARD_MS
+  }
+
+  pure def wakeExpiredEnabled(
+    phase: int,
+    syncMs: int,
+    t: ClockTier,
+    residual: int,
+    trim: int,
+    trimSet: bool,
+    nextNow: int,
+    k: int
+  ): bool = {
+    val center = nextSlotMs(phase, k, trim, trimSet, t)
+    val guard = guardAtCenter(center, syncMs, t, residual)
+    isFirstEligibleSlot(phase, syncMs, t, residual, trim, trimSet, nextNow, k)
+      and guard > MAX_GUARD_MS
+  }
+
+  // Exact integer `floor((diff * 1_000_000) / dtAnchor)` for the modeled anchor skew values
+  // (matches Rust `signed_ppm_clamped` bit-for-bit without non-linear SMT division).
+  pure def signedPpmAnchor(dtLocal: int, dtAnchor: int, maxPpm: int): int =
     if (dtAnchor <= 0 or maxPpm <= 0 or dtLocal == dtAnchor) 0
     else {
       val rawMag =
@@ -184,6 +224,13 @@ module clock_tier_rendezvous {
         } else 0
       val mag = clampInt(rawMag, 0, maxPpm)
       if (dtLocal >= dtAnchor) mag else -mag
+    }
+
+  pure def signedPpmPeer(errAbs: int, pos: bool, periods: int, maxPpm: int): int =
+    if (periods <= 0 or maxPpm <= 0 or errAbs == 0) 0
+    else {
+      val mag = clampInt(divBySmallPeriods(errAbs * 1000, periods), 0, maxPpm)
+      if (pos) mag else -mag
     }
 
   pure def nextTrimEma(curTrim: int, curSet: bool, sample: int, maxPpm: int): int = {
@@ -229,13 +276,17 @@ module clock_tier_rendezvous {
     ppmTrim' = 0,
     ppmTrimSet' = false,
     freqRefKind' = RefNone,
+    freqRefPeerId' = 0,
     freqRefLocalMs' = 0,
     freqRefAnchorMs' = 0,
+    lastObsLocalMs' = 0,
+    lastObsSet' = false,
     clockLost' = false,
     schedState' = SchedLocked,
     pulls' = 0,
     lockedSyncs' = 0,
     lastAnchorTsMs' = 0,
+    lastPeerId' = 0,
     lastPeerOffsetMs' = 0,
     lastOpenRx' = 995,
     lastCenter' = 1000,
@@ -256,8 +307,7 @@ module clock_tier_rendezvous {
       schedState == SchedLocked,
       localTier != TierUnknown,
       nextNow <= MAX_TIME,
-      isFirstEligibleSlot(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k),
-      guard <= MAX_GUARD_MS,
+      wakeAdvanceEnabled(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k),
       now' = nextNow,
       epochId' = epochId,
       phaseMs' = phaseMs,
@@ -269,13 +319,17 @@ module clock_tier_rendezvous {
       ppmTrim' = ppmTrim,
       ppmTrimSet' = ppmTrimSet,
       freqRefKind' = freqRefKind,
+      freqRefPeerId' = freqRefPeerId,
       freqRefLocalMs' = freqRefLocalMs,
       freqRefAnchorMs' = freqRefAnchorMs,
+      lastObsLocalMs' = lastObsLocalMs,
+      lastObsSet' = lastObsSet,
       clockLost' = clockLost,
       schedState' = SchedLocked,
       pulls' = pulls,
       lockedSyncs' = lockedSyncs,
       lastAnchorTsMs' = 0,
+      lastPeerId' = 0,
       lastPeerOffsetMs' = 0,
       lastOpenRx' = center - guard,
       lastCenter' = center,
@@ -290,14 +344,11 @@ module clock_tier_rendezvous {
   // Deep-sleep wake where the first eligible future slot's guard exceeds MAX_GUARD_MS -> fails closed.
   action wakeGuardExceeded(sleepMs: int, k: int): bool = {
     val nextNow = now + sleepMs
-    val center = nextSlotMs(phaseMs, k, ppmTrim, ppmTrimSet, localTier)
-    val guard = guardAtCenter(center, lastSyncMs, localTier, residualPhaseErrMs)
     all {
       schedState == SchedLocked,
       localTier != TierUnknown,
       nextNow <= MAX_TIME,
-      isFirstEligibleSlot(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k),
-      guard > MAX_GUARD_MS,
+      wakeExpiredEnabled(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k),
       now' = nextNow,
       epochId' = epochId,
       phaseMs' = phaseMs,
@@ -308,14 +359,18 @@ module clock_tier_rendezvous {
       ppmTrim' = ppmTrim,
       ppmTrimSet' = ppmTrimSet,
       freqRefKind' = freqRefKind,
+      freqRefPeerId' = freqRefPeerId,
       freqRefLocalMs' = freqRefLocalMs,
       freqRefAnchorMs' = freqRefAnchorMs,
+      lastObsLocalMs' = lastObsLocalMs,
+      lastObsSet' = lastObsSet,
       clockLost' = clockLost,
       phaseSource' = phaseSource,
       schedState' = SchedExpired,
       pulls' = pulls,
       lockedSyncs' = lockedSyncs,
       lastAnchorTsMs' = 0,
+      lastPeerId' = 0,
       lastPeerOffsetMs' = 0,
       lastOpenRx' = 0,
       lastCenter' = 0,
@@ -343,13 +398,17 @@ module clock_tier_rendezvous {
     ppmTrim' = ppmTrim,
     ppmTrimSet' = ppmTrimSet,
     freqRefKind' = RefNone,
+    freqRefPeerId' = 0,
     freqRefLocalMs' = 0,
     freqRefAnchorMs' = 0,
+    lastObsLocalMs' = 0,
+    lastObsSet' = false,
     clockLost' = true,
     schedState' = SchedExpired,
     pulls' = pulls,
     lockedSyncs' = lockedSyncs,
     lastAnchorTsMs' = 0,
+    lastPeerId' = 0,
     lastPeerOffsetMs' = 0,
     lastOpenRx' = 0,
     lastCenter' = 0,
@@ -375,13 +434,17 @@ module clock_tier_rendezvous {
     ppmTrim' = ppmTrim,
     ppmTrimSet' = ppmTrimSet,
     freqRefKind' = freqRefKind,
+    freqRefPeerId' = freqRefPeerId,
     freqRefLocalMs' = freqRefLocalMs,
     freqRefAnchorMs' = freqRefAnchorMs,
+    lastObsLocalMs' = lastObsLocalMs,
+    lastObsSet' = lastObsSet,
     clockLost' = clockLost,
     schedState' = schedState,
     pulls' = pulls,
     lockedSyncs' = lockedSyncs,
     lastAnchorTsMs' = 0,
+    lastPeerId' = 0,
     lastPeerOffsetMs' = 0,
     lastOpenRx' = lastOpenRx,
     lastCenter' = lastCenter,
@@ -393,7 +456,8 @@ module clock_tier_rendezvous {
   }
 
   // Peer sample from equal tier averages half the signed innovation against the active trimmed
-  // lattice clamped to ±MAX_STEP_MS without resetting `lastSyncMs` or training `ppmTrim`.
+  // lattice clamped to ±MAX_STEP_MS without resetting `lastSyncMs` or training `ppmTrim`, and
+  // advances the monotonic `lastObsLocalMs` watermark.
   action peerPullEqualAvg(offsetMs: int): bool = {
     val peerSlot = now + offsetMs
     val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)
@@ -406,7 +470,7 @@ module clock_tier_rendezvous {
       localTier != TierUnknown,
       pulls < MAX_PULLS,
       peerSlot >= lastSyncMs,
-      freqRefKind == RefNone or peerSlot > freqRefLocalMs,
+      not(lastObsSet) or peerSlot > lastObsLocalMs,
       now' = now,
       epochId' = epochId,
       phaseMs' = phaseMs + step,
@@ -418,13 +482,17 @@ module clock_tier_rendezvous {
       ppmTrim' = ppmTrim,
       ppmTrimSet' = ppmTrimSet,
       freqRefKind' = freqRefKind,
+      freqRefPeerId' = freqRefPeerId,
       freqRefLocalMs' = freqRefLocalMs,
       freqRefAnchorMs' = freqRefAnchorMs,
+      lastObsLocalMs' = peerSlot,
+      lastObsSet' = true,
       clockLost' = clockLost,
       schedState' = SchedLocked,
       pulls' = pulls + 1,
       lockedSyncs' = lockedSyncs,
       lastAnchorTsMs' = 0,
+      lastPeerId' = 1,
       lastPeerOffsetMs' = offsetMs,
       lastOpenRx' = lastOpenRx,
       lastCenter' = lastCenter,
@@ -436,40 +504,63 @@ module clock_tier_rendezvous {
     }
   }
 
-  // Peer sample from strictly higher tier pulls full signed innovation clamped to ±MAX_STEP_MS
-  // without resetting `lastSyncMs`.
-  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {
+  // Peer sample from strictly higher tier pulls full signed innovation clamped to ±MAX_STEP_MS,
+  // learns bounded `ppmTrim` across consecutive same-peer chirps when worst-case drift < PERIOD_MS / 4,
+  // rebases `phaseMs` to `predicted + step` whenever effective `ppmTrim` changes, and advances
+  // `lastObsLocalMs`.
+  action peerPullHigherFull(peerId: int, peerTier: ClockTier, offsetMs: int): bool = {
     val peerSlot = now + offsetMs
     val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)
     val rawErr = peerSlot - predicted
     val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)
     val residual = absInt(rawErr - step)
+    val samePeer = freqRefKind == RefHigherPeer and freqRefPeerId == peerId and peerSlot > freqRefLocalMs
+    val dtLocal = if (samePeer) peerSlot - freqRefLocalMs else 0
+    val worstPpm = tierMaxPpm(localTier) + tierMaxPpm(peerTier)
+    val maxDrift = ceilDiv(dtLocal * worstPpm, PPM_SCALE)
+    val rem = dtLocal % PERIOD_MS
+    val errAbs = if (rem <= PERIOD_MS / 2) rem else PERIOD_MS - rem
+    val pos = rem <= PERIOD_MS / 2
+    val dtTrue = if (rem <= PERIOD_MS / 2) dtLocal - rem else dtLocal + (PERIOD_MS - rem)
+    val periods = dtTrue / PERIOD_MS
+    val canTrain = samePeer and maxDrift < PERIOD_MS / 4 and dtTrue >= MIN_FREQ_EST_DT_MS
+    val samplePpm = signedPpmPeer(errAbs, pos, periods, tierMaxPpm(localTier))
+    val nextTrim =
+      if (canTrain) nextTrimEma(ppmTrim, ppmTrimSet, samplePpm, tierMaxPpm(localTier))
+      else ppmTrim
+    val nextTrimSet = ppmTrimSet or canTrain
+    val oldEff = effectiveSlotPpmTrim(ppmTrim, ppmTrimSet, localTier)
+    val newEff = effectiveSlotPpmTrim(nextTrim, nextTrimSet, localTier)
+    val nextPhase = if (newEff != oldEff) predicted + step else phaseMs + step
     all {
       schedState == SchedLocked,
       localTier != TierUnknown,
       tierRank(peerTier) > tierRank(localTier),
       pulls < MAX_PULLS,
       peerSlot >= lastSyncMs,
-      freqRefKind == RefNone or peerSlot > freqRefLocalMs,
-      freqRefKind != RefHigherPeer,
+      not(lastObsSet) or peerSlot > lastObsLocalMs,
       now' = now,
       epochId' = epochId,
-      phaseMs' = phaseMs + step,
+      phaseMs' = nextPhase,
       lastSyncMs' = lastSyncMs,
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = SrcPeerCoasting,
       residualPhaseErrMs' = residual,
-      ppmTrim' = ppmTrim,
-      ppmTrimSet' = ppmTrimSet,
+      ppmTrim' = nextTrim,
+      ppmTrimSet' = nextTrimSet,
       freqRefKind' = RefHigherPeer,
+      freqRefPeerId' = peerId,
       freqRefLocalMs' = peerSlot,
       freqRefAnchorMs' = 0,
+      lastObsLocalMs' = peerSlot,
+      lastObsSet' = true,
       clockLost' = clockLost,
       schedState' = SchedLocked,
       pulls' = pulls + 1,
       lockedSyncs' = lockedSyncs,
       lastAnchorTsMs' = 0,
+      lastPeerId' = peerId,
       lastPeerOffsetMs' = offsetMs,
       lastOpenRx' = lastOpenRx,
       lastCenter' = lastCenter,
@@ -482,8 +573,9 @@ module clock_tier_rendezvous {
   }
 
   // Authoritative anchor resync (`observe_anchor_sync` / `reanchor_epoch`) restores lock,
-  // learns bounded integer `ppmTrim` when a prior same-epoch anchor sample exists with
-  // `dt_anchor >= MIN_FREQ_EST_DT_MS`, clamps `ppmTrim` on tier change, and rebases `phaseMs`.
+  // enforces `now > lastObsLocalMs` in the same epoch, learns bounded integer `ppmTrim` when a
+  // prior same-epoch anchor sample exists with `dt_anchor >= MIN_FREQ_EST_DT_MS`, clamps `ppmTrim`
+  // on tier change, and rebases `phaseMs`.
   action anchorResync(nextTier: ClockTier, anchorSkewMs: int): bool = {
     val maxPpm = tierMaxPpm(nextTier)
     val baseTrim = if (ppmTrimSet) clampInt(ppmTrim, -maxPpm, maxPpm) else 0
@@ -493,12 +585,13 @@ module clock_tier_rendezvous {
     val dtAnchor = anchorTs - freqRefAnchorMs
     val canTrain = hasPriorAnchor and dtLocal > 0 and dtAnchor >= MIN_FREQ_EST_DT_MS
     val learnedTrim =
-      if (canTrain) nextTrimEma(baseTrim, ppmTrimSet, signedPpmClamped(dtLocal, dtAnchor, maxPpm), maxPpm)
+      if (canTrain) nextTrimEma(baseTrim, ppmTrimSet, signedPpmAnchor(dtLocal, dtAnchor, maxPpm), maxPpm)
       else baseTrim
     val nextTrimSet = ppmTrimSet or canTrain
     all {
       nextTier != TierUnknown,
       schedState == SchedExpired or lockedSyncs < MAX_LOCKED_SYNCS,
+      clockLost or not(lastObsSet) or now > lastObsLocalMs,
       not(hasPriorAnchor) or (now > freqRefLocalMs and anchorTs > freqRefAnchorMs),
       now' = now,
       epochId' = epochId,
@@ -510,14 +603,18 @@ module clock_tier_rendezvous {
       ppmTrim' = learnedTrim,
       ppmTrimSet' = nextTrimSet,
       freqRefKind' = RefAnchor,
+      freqRefPeerId' = 0,
       freqRefLocalMs' = now,
       freqRefAnchorMs' = anchorTs,
+      lastObsLocalMs' = now,
+      lastObsSet' = true,
       clockLost' = false,
       phaseSource' = SrcAuthoritative,
       schedState' = SchedLocked,
       pulls' = pulls,
       lockedSyncs' = if (schedState == SchedLocked) lockedSyncs + 1 else lockedSyncs,
       lastAnchorTsMs' = anchorTs,
+      lastPeerId' = 0,
       lastPeerOffsetMs' = 0,
       lastOpenRx' = now - JITTER_FLOOR_MS,
       lastCenter' = now,
@@ -550,9 +647,10 @@ module clock_tier_rendezvous {
       peerPullEqualAvg(offsetMs)
     },
     {
+      nondet peerId = oneOf(Set(1, 2))
       nondet peerTier = oneOf(Set(TierCalRc, TierXtal32k))
-      nondet offsetMs = oneOf(Set(-24, 24))
-      peerPullHigherFull(peerTier, offsetMs)
+      nondet offsetMs = oneOf(Set(0, 24))
+      peerPullHigherFull(peerId, peerTier, offsetMs)
     },
     {
       nondet nextTier = oneOf(Set(TierCalRc, TierXtal32k))
@@ -607,21 +705,24 @@ module clock_tier_rendezvous {
     not(ppmTrimSet) implies (ppmTrim == 0),
   }
 
-  // Every modeled wake when locked & within MAX_TIME has a unique first eligible future slot `k`
-  // in `1..=11` (by strict monotonicity of `open(k) = center(k) - guard(k)` and discrete IVT:
-  // `open(0) < nextNow <= open(11)`), partitioning outcomes cleanly into `wakeAdvanceOk` XOR
-  // `wakeGuardExceeded`.
+  // Directly asserts that every modeled wake when locked & within MAX_TIME has a unique first
+  // eligible future slot (`eligibleCount == 1`) and exact mutual exclusivity + completeness of
+  // `wakeAdvanceEnabled` XOR `wakeExpiredEnabled`.
   val inv_wake_outcome_partition =
     (schedState == SchedLocked and localTier != TierUnknown) implies
       Set(1000, 3000, 5000).forall(sleepMs =>
         (now + sleepMs <= MAX_TIME) implies {
           val nextNow = now + sleepMs
-          val effTrim = effectiveSlotPpmTrim(ppmTrim, ppmTrimSet, localTier)
-          val g0 = guardAtCenter(phaseMs, lastSyncMs, localTier, residualPhaseErrMs)
-          val d11 = (11 * absInt(effTrim)) / 1000
-          val c11 = if (effTrim >= 0) phaseMs + 11000 + d11 else phaseMs + 11000 - d11
-          val g11 = guardAtCenter(c11, lastSyncMs, localTier, residualPhaseErrMs)
-          phaseMs - g0 < nextNow and c11 - g11 >= nextNow
+          val advExists = 1.to(11).exists(k =>
+            wakeAdvanceEnabled(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k)
+          )
+          val expExists = 1.to(11).exists(k =>
+            wakeExpiredEnabled(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k)
+          )
+          val eligibleCount = 1.to(11).filter(k =>
+            isFirstEligibleSlot(phaseMs, lastSyncMs, localTier, residualPhaseErrMs, ppmTrim, ppmTrimSet, nextNow, k)
+          ).size()
+          (advExists != expExists) and (eligibleCount == 1)
         }
       )
 
@@ -642,40 +743,46 @@ module clock_tier_rendezvous {
   ) implies always(schedState == SchedExpired implies eventually(schedState == SchedLocked))
 
   run fullCoverageWitness = init
-    // 1. Multi-miss deep sleep advance (3000 ms -> skips 4 missed slots, guard widens within cap)
-    .then(wakeAdvanceOk(3000, 4))
-    .expect(schedState == SchedLocked and lastSlotsAdvanced == 4 and lastOpenRx >= now and lastGuard <= MAX_GUARD_MS)
-    // 2. First authoritative anchor sync establishes Anchor frequency reference at now = 4000
+    // 1. Multi-miss deep sleep advance (1000 ms -> now = 2000)
+    .then(wakeAdvanceOk(1000, 2))
+    .expect(schedState == SchedLocked and lastSlotsAdvanced == 2 and lastOpenRx >= now and lastGuard <= MAX_GUARD_MS)
+    // 2. First authoritative anchor sync establishes Anchor frequency reference at now = 2000
     .then(anchorResync(TierCalRc, 0))
-    .expect(schedState == SchedLocked and freqRefKind == RefAnchor and ppmTrim == 0)
-    // 3. Sleep 3000 ms -> now = 7000, advance 4 slots to 8000
+    .expect(schedState == SchedLocked and freqRefKind == RefAnchor and ppmTrim == 0 and not(ppmTrimSet))
+    // 3. Sleep 3000 ms -> now = 5000, advance 4 slots to 6000
     .then(wakeAdvanceOk(3000, 4))
     .expect(schedState == SchedLocked and lastSlotsAdvanced == 4)
     // 4. Second authoritative anchor sync with +6 ms local skew over 2994 ms anchor dt -> learns +2004 ppm!
     .then(anchorResync(TierCalRc, 6))
     .expect(schedState == SchedLocked and ppmTrim == 2004 and ppmTrimSet)
-    // 5. Trimmed deep-sleep wake (1000 ms -> now = 8000, center = 9004 using +2004 ppm trim)
+    // 5. Trimmed deep-sleep wake (1000 ms -> now = 6000, center = 7004 using +2004 ppm trim)
     .then(wakeAdvanceOk(1000, 2))
-    .expect(schedState == SchedLocked and lastSlotsAdvanced == 2 and lastCenter == 9004)
+    .expect(schedState == SchedLocked and lastSlotsAdvanced == 2 and lastCenter == 7004)
     // 6. Lower-tier peer sample ignored without mutation
     .then(peerPullIgnoredLower(TierUncalRc))
     .expect(lastStepMs == 0 and phaseSource == SrcAuthoritative and ppmTrim == 2004)
-    // 7. Equal-tier peer sample averages half the trimmed innovation (+22 / 2 = +11) without mutating ppmTrim
-    .then(peerPullEqualAvg(24))
-    .expect(lastStepMs == 11 and phaseSource == SrcPeerCoasting and ppmTrim == 2004)
-    // 8. Higher-tier peer sample pulls full trimmed innovation (-37) clamped to -MAX_STEP_MS (-15, residual = 22)
-    .then(peerPullHigherFull(TierXtal32k, -24))
-    .expect(lastStepMs == -15 and residualPhaseErrMs == 22 and phaseSource == SrcPeerCoasting)
-    // 9. Wake where guardNow (47) <= MAX_GUARD_MS (50) yet first eligible future slot k=3 has guard 58 > 50 -> fails closed
-    .then(wakeGuardExceeded(1000, 3))
+    // 7. Equal-tier peer sample at 5976 (-24 ms) averages half the trimmed innovation (-26 / 2 = -13) and updates lastObsLocalMs
+    .then(peerPullEqualAvg(-24))
+    .expect(lastStepMs == -13 and phaseSource == SrcPeerCoasting and lastObsLocalMs == 5976 and ppmTrim == 2004)
+    // 8. First higher-tier peer chirp from peer 1 at 6000 (> 5976) sets RefHigherPeer(1, 6000)
+    .then(peerPullHigherFull(1, TierXtal32k, 0))
+    .expect(freqRefKind == RefHigherPeer and freqRefPeerId == 1 and freqRefLocalMs == 6000 and lastObsLocalMs == 6000)
+    // 9. Advance 1000 ms -> now = 7000 (k=3 is first eligible slot after phaseMs=4998)
+    .then(wakeAdvanceOk(1000, 3))
+    .expect(schedState == SchedLocked and lastSlotsAdvanced == 3)
+    // 10. Second consecutive higher-tier chirp from peer 1 at 7024 (dtLocal = 1024 -> +5000 clamped -> EMA 2753 ppm, rebases phaseMs, clamps step +15)
+    .then(peerPullHigherFull(1, TierXtal32k, 24))
+    .expect(ppmTrim == 2753 and ppmTrimSet and lastStepMs == 15 and residualPhaseErrMs > 0 and phaseSource == SrcPeerCoasting)
+    // 11. Wake where first eligible future slot exceeds MAX_GUARD_MS -> fails closed to SchedExpired
+    .then(wakeGuardExceeded(1000, 2))
     .expect(schedState == SchedExpired)
-    // 10. Authoritative anchor resync restores lock and promotes to TierXtal32k (clamping ppmTrim to 50)
+    // 12. Authoritative anchor resync at now = 8000 (> lastObsLocalMs = 7024) restores lock and promotes to TierXtal32k (clamping ppmTrim to 50)
     .then(anchorResync(TierXtal32k, 0))
     .expect(schedState == SchedLocked and localTier == TierXtal32k and ppmTrim == 50 and phaseSource == SrcAuthoritative)
-    // 11. Clock discontinuity fails closed to SchedExpired
+    // 13. Clock discontinuity fails closed to SchedExpired
     .then(wakeClockLost)
-    .expect(schedState == SchedExpired and clockLost)
-    // 12. Final post-reset anchor recovery
+    .expect(schedState == SchedExpired and clockLost and not(lastObsSet))
+    // 14. Final post-reset anchor recovery
     .then(anchorResync(TierCalRc, 0))
     .expect(schedState == SchedLocked and not(clockLost) and phaseSource == SrcAuthoritative)
 }

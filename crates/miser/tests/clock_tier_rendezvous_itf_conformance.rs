@@ -12,7 +12,7 @@ use miser::clocks::ClockQualityTier;
 use miser::handoff::Clock;
 use miser::retention::RtcAllocator;
 use miser::rtc_margin::{
-    max_coasting_horizon_ms, pairwise_guard_ms, PhasePullOutcome, PhaseSource,
+    max_coasting_horizon_ms, pairwise_guard_ms, FreqRefState, PhasePullOutcome, PhaseSource,
     RetainedSlotSchedule, ScheduleExpired, RTC_SLOT_SCHEDULE_RETENTION_WORDS,
 };
 use std::collections::BTreeSet;
@@ -29,13 +29,17 @@ const EXPECTED_VARS: &[&str] = &[
     "ppmTrim",
     "ppmTrimSet",
     "freqRefKind",
+    "freqRefPeerId",
     "freqRefLocalMs",
     "freqRefAnchorMs",
+    "lastObsLocalMs",
+    "lastObsSet",
     "clockLost",
     "schedState",
     "pulls",
     "lockedSyncs",
     "lastAnchorTsMs",
+    "lastPeerId",
     "lastPeerOffsetMs",
     "lastOpenRx",
     "lastCenter",
@@ -80,12 +84,27 @@ fn parse_source(tag: &str) -> PhaseSource {
     }
 }
 
+fn parse_freq_ref(kind: &str, peer_id: u32, local_ms: u64, anchor_ms: u64) -> FreqRefState {
+    match kind {
+        "RefNone" => FreqRefState::None,
+        "RefAnchor" => FreqRefState::Anchor {
+            local_ms,
+            anchor_ms,
+        },
+        "RefHigherPeer" => FreqRefState::HigherPeer {
+            peer_id: NonZeroU32::new(peer_id).expect("RefHigherPeer must carry non-zero peer_id"),
+            peer_slot_ms: local_ms,
+        },
+        other => panic!("unexpected FreqRefKind tag `{other}`"),
+    }
+}
+
 #[test]
 fn clock_tier_rendezvous_itf_conformance_replay() {
     let trace = ItfTrace::load_checked_in("clock_tier_rendezvous.itf.json");
     trace.assert_vars(EXPECTED_VARS);
 
-    let peer_id = NonZeroU32::new(1).unwrap();
+    let default_peer_id = NonZeroU32::new(1).unwrap();
     let mut sched = RetainedSlotSchedule::new(
         1,
         1_000,
@@ -121,9 +140,22 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         let want_source = parse_source(st.field("phaseSource").as_tag());
         let want_residual = st.field("residualPhaseErrMs").as_u32();
         let want_ppm_trim = st.field("ppmTrim").as_i64() as i32;
+        let want_ppm_trim_set = st.field("ppmTrimSet").as_bool();
+        let want_freq_ref = parse_freq_ref(
+            st.field("freqRefKind").as_tag(),
+            st.field("freqRefPeerId").as_u32(),
+            st.field("freqRefLocalMs").as_u64(),
+            st.field("freqRefAnchorMs").as_u64(),
+        );
+        let want_last_obs = if st.field("lastObsSet").as_bool() {
+            Some(st.field("lastObsLocalMs").as_u64())
+        } else {
+            None
+        };
         let want_clock_lost = st.field("clockLost").as_bool();
         let want_state = st.field("schedState").as_tag();
         let want_anchor_ts = st.field("lastAnchorTsMs").as_u64();
+        let want_peer_id = st.field("lastPeerId").as_u32();
         let want_peer_offset = st.field("lastPeerOffsetMs").as_i64();
         let want_open = st.field("lastOpenRx").as_u64();
         let want_center = st.field("lastCenter").as_u64();
@@ -208,7 +240,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
             "ActPeerPullIgnoredLower" => {
                 let before = sched;
                 let out = sched.resync_from_peer_sample(
-                    peer_id,
+                    default_peer_id,
                     now,
                     0,
                     0,
@@ -220,6 +252,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                 assert_eq!(want_step, 0, "step {step}");
             }
             "ActPeerPullEqualAvg" => {
+                let peer_id = NonZeroU32::new(want_peer_id).unwrap_or(default_peer_id);
                 let (rx_done, toa) = if want_peer_offset >= 0 {
                     (now + want_peer_offset as u64, 0)
                 } else {
@@ -244,6 +277,8 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                 );
             }
             "ActPeerPullHigherFull" => {
+                let peer_id =
+                    NonZeroU32::new(want_peer_id).expect("higher-tier peer pull requires peer_id");
                 let (rx_done, toa) = if want_peer_offset >= 0 {
                     (now + want_peer_offset as u64, 0)
                 } else {
@@ -302,7 +337,18 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         assert_eq!(sched.peer_ppm(), want_peer_ppm, "step {step}");
         assert_eq!(sched.phase_source(), want_source, "step {step}");
         assert_eq!(sched.residual_phase_err_ms(), want_residual, "step {step}");
-        assert_eq!(sched.ppm_trim(), want_ppm_trim, "step {step}");
+        assert_eq!(sched.ppm_trim(), want_ppm_trim, "step {step} ppm_trim");
+        assert_eq!(
+            sched.ppm_trim_opt().is_some(),
+            want_ppm_trim_set,
+            "step {step} ppmTrimSet"
+        );
+        assert_eq!(sched.freq_ref(), want_freq_ref, "step {step} freq_ref");
+        assert_eq!(
+            sched.last_obs_local_ms(),
+            want_last_obs,
+            "step {step} last_obs_local_ms"
+        );
         expect.verified();
     }
 

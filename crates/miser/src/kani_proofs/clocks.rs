@@ -709,9 +709,9 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
     );
 }
 
-/// Proof #39 (HYP-11): `RetainedSlotSchedule` 16-word `RtcStorable` v2 roundtrip preserves
-/// `residual_phase_err_ms`, `ppm_trim`, `FreqRefState`, and `set_clock_tier` clamping across
-/// deep-sleep stash/restore.
+/// Proof #39 (HYP-11): `RetainedSlotSchedule` 18-word `RtcStorable` v3 roundtrip preserves
+/// `residual_phase_err_ms`, `ppm_trim`, `FreqRefState`, `last_obs_local_ms`, and `set_clock_tier`
+/// clamping across deep-sleep stash/restore.
 #[kani::proof]
 #[kani::unwind(22)]
 #[kani::solver(kissat)]
@@ -860,8 +860,8 @@ fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     );
     let max_ppm = ClockQualityTier::CalibratedRc.max_ppm() as i32;
 
-    let dt_anchor: u16 = 1_000 + u16::from(kani::any::<u8>() & 0x3F);
-    let dt_local: u16 = 1_000 + u16::from(kani::any::<u8>() & 0x3F);
+    let dt_anchor: u16 = 1_000 + (kani::any::<u16>() & 0x07FF);
+    let dt_local: u16 = 1_000 + (kani::any::<u16>() & 0x07FF);
     let Ok(trim0) = sched.observe_anchor_sync(10_000, 10_000, 10_000) else {
         panic!("first anchor sync must succeed");
     };
@@ -877,17 +877,17 @@ fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     assert!(sched.ppm_trim() == learned);
 
     // Independent divider-free signed exact oracle (kills sign-reversed & off-by-one estimators).
-    let diff_abs = u64::from(dt_local.abs_diff(dt_anchor));
-    let dt_a = u64::from(dt_anchor);
+    let diff_abs = u32::from(dt_local.abs_diff(dt_anchor));
+    let dt_a = u32::from(dt_anchor);
     let pos = dt_local >= dt_anchor;
-    let scaled_diff = diff_abs * u64::from(PPM_SCALE);
-    let cap_prod = dt_a * u64::from(max_ppm as u32);
+    let scaled_diff = diff_abs * PPM_SCALE;
+    let cap_prod = dt_a * (max_ppm as u32);
     if diff_abs == 0 {
         assert!(learned == 0);
     } else if scaled_diff >= cap_prod {
         assert!(learned == if pos { max_ppm } else { -max_ppm });
     } else {
-        let mag = u64::from(learned.unsigned_abs());
+        let mag = learned.unsigned_abs();
         if learned != 0 {
             assert!((learned > 0) == pos);
         }
@@ -1056,6 +1056,34 @@ fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
     assert!(matches!(out1, PhasePullOutcome::Applied { .. }));
     assert!(matches!(out2, PhasePullOutcome::Applied { .. }));
     assert!(sched.ppm_trim() == learned);
+
+    // Negative phase correction underflow with active +5_000 ppm trim must lift by effective
+    // trimmed period (1005 ms) so `(phase=0, period=1000, trim=+5000, step=-1)` yields 1004, 2009.
+    let mut underflow = RetainedSlotSchedule::new(
+        1,
+        0,
+        NonZeroU32::new(1_000).unwrap(),
+        0,
+        5_000,
+        50,
+        5,
+        ClockQualityTier::CalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
+    assert!(underflow.observe_anchor_sync(0, 0, 0) == Ok(0));
+    assert!(underflow.observe_anchor_sync(1_005, 1_000, 0) == Ok(5_000));
+    let uf_out =
+        underflow.resync_from_peer_sample(peer_hi, 2_009, 0, 0, ClockQualityTier::Xtal32k, 15);
+    assert!(
+        uf_out
+            == PhasePullOutcome::Applied {
+                applied_step_ms: -1,
+                residual_error_ms: 0,
+                source: PhaseSource::PeerCoasting,
+            }
+    );
+    assert!(underflow.phase_ms() == 1_004);
+    assert!(underflow.next_slot_ms(1) == Some(2_009));
 
     kani::cover!(positive, "equal-tier preserves positive populated ppm_trim");
     kani::cover!(
