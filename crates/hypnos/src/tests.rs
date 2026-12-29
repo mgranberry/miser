@@ -1239,3 +1239,188 @@ fn divider_enable_unwind_switches_off_once_before_unlock() {
     assert_eq!(calls, [(true, 1), (false, 1)]);
     assert!(access.lock().can_light_sleep());
 }
+
+#[test]
+fn sleep_pin_planner_prevents_button_contention_fet_glitch_and_vrtc_wipe() {
+    use miser::pins::PinNumber;
+    use miser::sleep_plan::{InputPull, WakePinKind};
+
+    use crate::sleep_planner::{
+        ExpanderHoldPin, LeaseBit, LeaseMask, OutputSleepPolicy, PinDeclaration, PinElectricalRole,
+        SleepPinPlanError, SleepPinPlanner,
+    };
+
+    let gnss_vrtc_lease = LeaseBit::new(0).unwrap();
+    let k1_button = PinNumber::new(21).unwrap();
+    let p0_14_fet = PinNumber::new(14).unwrap();
+    let p0_08_vrtc = PinNumber::new(8).unwrap();
+    let unused_pin = PinNumber::new(12).unwrap();
+
+    let mut planner = SleepPinPlanner::<8>::new();
+    let btn_decl =
+        PinDeclaration::mcu_input_pull_up(k1_button, Some(WakePinKind::UnconditionalExternal));
+    assert_eq!(btn_decl.role(), PinElectricalRole::InputPullUp);
+    planner.declare(btn_decl).unwrap();
+    planner
+        .declare(PinDeclaration::mcu_output(
+            p0_14_fet,
+            false,
+            OutputSleepPolicy::Deassert,
+        ))
+        .unwrap();
+    planner
+        .declare(PinDeclaration::mcu_output(
+            p0_08_vrtc,
+            true,
+            OutputSleepPolicy::AssertWhileLeased(gnss_vrtc_lease),
+        ))
+        .unwrap();
+    planner
+        .declare(PinDeclaration::mcu_hiz(unused_pin))
+        .unwrap();
+    planner
+        .declare(PinDeclaration::expander_output(
+            0,
+            1,
+            false,
+            OutputSleepPolicy::Deassert,
+        ))
+        .unwrap();
+
+    // Duplicate pin declaration rejected without mutation.
+    assert_eq!(
+        planner.declare(PinDeclaration::mcu_output(
+            k1_button,
+            true,
+            OutputSleepPolicy::KeepAsserted
+        )),
+        Err(SleepPinPlanError::DuplicateMcuPin(21))
+    );
+
+    // Without GNSS lease: P0.14 active-low FET deasserts HIGH, P0.08 VRTC deasserts LOW,
+    // GPIO21 is an input pull-up wake (never in sleep_holds), expander active-low CS deasserts HIGH.
+    let unleased = planner.build(LeaseMask::EMPTY).unwrap();
+    let holds = unleased.mcu_plan().sleep_holds();
+    assert_eq!(holds.len(), 2);
+    assert_eq!(holds[0].unwrap().pin, 14);
+    assert!(holds[0].unwrap().high);
+    assert_eq!(holds[1].unwrap().pin, 8);
+    assert!(!holds[1].unwrap().high);
+    assert_eq!(unleased.mcu_plan().wake_inputs().len(), 1);
+    let wake = unleased.mcu_plan().wake_inputs()[0].unwrap();
+    assert_eq!(wake.pin, 21);
+    assert_eq!(wake.pull, InputPull::Up);
+    assert!(wake.inverted);
+    assert_eq!(
+        unleased.expander_holds()[0],
+        Some(ExpanderHoldPin {
+            expander: 0,
+            bit: 1,
+            high: true,
+        })
+    );
+    assert_ne!(unleased.hiz_mask() & (1u64 << 12), 0);
+
+    // With GNSS lease active: P0.08 VRTC stays HIGH!
+    let leased = planner
+        .build(LeaseMask::EMPTY.with(gnss_vrtc_lease))
+        .unwrap();
+    assert!(leased.mcu_plan().sleep_holds()[1].unwrap().high);
+}
+
+#[test]
+fn expander_shadow_and_shared_spi_cs_guard_mutual_exclusion_and_fault_recovery() {
+    use crate::spi_cs::{CsError, ExpanderBus, ExpanderError, ExpanderPin, ExpanderShadow};
+
+    struct MockI2c {
+        ports: [u8; 2],
+        fail: bool,
+    }
+    impl ExpanderBus for MockI2c {
+        type Error = &'static str;
+        fn write_port(&mut self, port: usize, value: u8) -> Result<(), Self::Error> {
+            if self.fail {
+                return Err("i2c-nack");
+            }
+            self.ports[port] = value;
+            Ok(())
+        }
+    }
+
+    let ex_lora_cs = ExpanderPin::new(0, 1).unwrap();
+    let ex_lcd_cs = ExpanderPin::new(0, 2).unwrap();
+    let backlight = ExpanderPin::new(1, 0).unwrap();
+    let cs_mask = [ex_lora_cs.mask() | ex_lcd_cs.mask(), 0];
+
+    let mut bus = MockI2c {
+        ports: [0, 0],
+        fail: false,
+    };
+    let mut shadow = ExpanderShadow::init(&mut bus, [0, 0], cs_mask).unwrap();
+    assert_eq!(bus.ports[0], cs_mask[0]);
+    assert_eq!(shadow.shadow_port(0), Some(cs_mask[0]));
+
+    // Cannot twiddle CS pins via set_pin.
+    assert_eq!(
+        shadow.set_pin(&mut bus, ex_lora_cs, false),
+        Err(ExpanderError::CsPinRequiresGuard)
+    );
+
+    // Non-CS pin works and rolls back on I2C error.
+    shadow.set_pin(&mut bus, backlight, true).unwrap();
+    assert_eq!(bus.ports[1], 1);
+    bus.fail = true;
+    assert_eq!(
+        shadow.set_pin(&mut bus, backlight, false),
+        Err(ExpanderError::Bus("i2c-nack"))
+    );
+    assert_eq!(shadow.shadow_port(1), Some(1));
+    assert_eq!(bus.ports[1], 1);
+
+    // Acquire LoRa CS, fail release -> ReleaseFault blocks LCD CS until recovery.
+    bus.fail = false;
+    let mut spi = 0u32;
+    let mut g = shadow.acquire_cs(&mut bus, &mut spi, ex_lora_cs).unwrap();
+    *g.spi_mut() += 1;
+    assert_eq!(bus.ports[0] & ex_lora_cs.mask(), 0);
+    assert_ne!(bus.ports[0] & ex_lcd_cs.mask(), 0);
+
+    bus.fail = true;
+    assert_eq!(g.release(&mut bus), Err("i2c-nack"));
+    assert!(shadow.is_faulted());
+    assert_eq!(shadow.shadow_port(0), Some(bus.ports[0]));
+
+    bus.fail = false;
+    assert!(matches!(
+        shadow.acquire_cs(&mut bus, &mut spi, ex_lcd_cs),
+        Err(CsError::BusFaulted)
+    ));
+    shadow.recover_all_cs_high(&mut bus).unwrap();
+    assert!(!shadow.is_faulted());
+    assert_eq!(bus.ports[0] & cs_mask[0], cs_mask[0]);
+
+    // Now LCD CS can be acquired and released cleanly.
+    let g2 = shadow.acquire_cs(&mut bus, &mut spi, ex_lcd_cs).unwrap();
+    g2.release(&mut bus).unwrap();
+    assert_eq!(bus.ports[0] & cs_mask[0], cs_mask[0]);
+}
+
+#[test]
+#[should_panic(expected = "SharedSpiCsGuard dropped without calling release")]
+fn shared_spi_cs_guard_drop_without_release_trips_linear_bomb() {
+    use crate::spi_cs::{ExpanderBus, ExpanderPin, ExpanderShadow};
+
+    struct OkBus([u8; 1]);
+    impl ExpanderBus for OkBus {
+        type Error = ();
+        fn write_port(&mut self, port: usize, value: u8) -> Result<(), ()> {
+            self.0[port] = value;
+            Ok(())
+        }
+    }
+    let cs = ExpanderPin::new(0, 0).unwrap();
+    let mut bus = OkBus([0]);
+    let mut spi = ();
+    let mut shadow = ExpanderShadow::init(&mut bus, [0], [cs.mask()]).unwrap();
+    let _leaked = shadow.acquire_cs(&mut bus, &mut spi, cs).unwrap();
+}

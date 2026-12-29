@@ -2039,3 +2039,168 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         Ok(())
     }));
 }
+
+#[test]
+fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
+    use crate::crypto::{
+        CryptoSelfTest, EntropyError, EntropyHealthError, EntropySource, HealthCheckedEntropy,
+        HealthTestConfig, HealthTestConfigError, NistHealthMonitor, RawEntropySource,
+        UnverifiedCrypto,
+    };
+
+    assert_eq!(
+        HealthTestConfig::new(1, 512, 325),
+        Err(HealthTestConfigError::InvalidRctCutoff)
+    );
+    assert_eq!(
+        HealthTestConfig::new(21, 1, 1),
+        Err(HealthTestConfigError::InvalidAptWindow)
+    );
+    assert_eq!(
+        HealthTestConfig::new(21, 16, 17),
+        Err(HealthTestConfigError::InvalidAptCutoff)
+    );
+
+    let cfg = HealthTestConfig::new(3, 5, 3).unwrap();
+
+    // 1. RCT catches 3 identical consecutive samples and latches fail-closed.
+    let mut mon = NistHealthMonitor::new(cfg);
+    assert_eq!(mon.feed_slice(&[1, 2, 2]), Ok(()));
+    assert_eq!(
+        mon.feed_sample(2),
+        Err(EntropyHealthError::RepetitionCountExceeded)
+    );
+    assert_eq!(
+        mon.feed_sample(9),
+        Err(EntropyHealthError::RepetitionCountExceeded)
+    );
+    mon.reset();
+    assert!(mon.is_healthy());
+
+    // 2. APT catches 3 non-consecutive matches of the window reference within W=5.
+    assert_eq!(mon.feed_slice(&[7, 1, 7, 2]), Ok(()));
+    assert_eq!(
+        mon.feed_sample(7),
+        Err(EntropyHealthError::AdaptiveProportionExceeded)
+    );
+    assert!(!mon.is_healthy());
+
+    // 3. HealthCheckedEntropy scrubs destination on fault & source error, and supports startup test.
+    struct SeqTrng {
+        seq: &'static [u8],
+        idx: usize,
+        fail: bool,
+    }
+    impl RawEntropySource for SeqTrng {
+        type Error = &'static str;
+        fn fill_raw_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fail {
+                dest.fill(0xDE);
+                return Err("trng-bus-err");
+            }
+            for b in dest.iter_mut() {
+                *b = self.seq[self.idx % self.seq.len()];
+                self.idx += 1;
+            }
+            Ok(())
+        }
+    }
+
+    let mut healthy_rng = HealthCheckedEntropy::new(
+        SeqTrng {
+            seq: &[1, 2, 3, 4, 5, 6, 7, 8],
+            idx: 0,
+            fail: false,
+        },
+        HealthTestConfig::NIST_NON_BINARY_DEFAULT,
+    );
+    healthy_rng.run_startup_test(64).unwrap();
+    let mut buf = [0u8; 4];
+    healthy_rng.fill_bytes(&mut buf).unwrap();
+    assert_eq!(buf, [1, 2, 3, 4]);
+
+    let mut stuck_rng = HealthCheckedEntropy::new(
+        SeqTrng {
+            seq: &[0xAA],
+            idx: 0,
+            fail: false,
+        },
+        cfg,
+    );
+    let mut out = [0xFFu8; 4];
+    assert_eq!(
+        stuck_rng.fill_bytes(&mut out),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::RepetitionCountExceeded
+        ))
+    );
+    assert_eq!(out, [0, 0, 0, 0]);
+
+    let mut err_rng = HealthCheckedEntropy::new(
+        SeqTrng {
+            seq: &[1, 2],
+            idx: 0,
+            fail: true,
+        },
+        cfg,
+    );
+    let mut out2 = [0xFFu8; 4];
+    assert_eq!(
+        err_rng.fill_bytes(&mut out2),
+        Err(EntropyError::Source("trng-bus-err"))
+    );
+    assert_eq!(out2, [0, 0, 0, 0]);
+
+    // 4. Consuming UnverifiedCrypto -> VerifiedCrypto typestate.
+    struct MockCrypto {
+        pass: bool,
+        trng: HealthCheckedEntropy<SeqTrng>,
+    }
+    impl CryptoSelfTest for MockCrypto {
+        type Error = u8;
+        fn run_boot_kats(&mut self) -> Result<(), u8> {
+            if self.pass {
+                self.trng.run_startup_test(16).map_err(|_| 2)?;
+                Ok(())
+            } else {
+                Err(1)
+            }
+        }
+    }
+    impl EntropySource for MockCrypto {
+        type Error = EntropyError<&'static str>;
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            self.trng.fill_bytes(dest)
+        }
+    }
+
+    let fail_crypto = UnverifiedCrypto::new(MockCrypto {
+        pass: false,
+        trng: HealthCheckedEntropy::new(
+            SeqTrng {
+                seq: &[1, 2, 3, 4],
+                idx: 0,
+                fail: false,
+            },
+            cfg,
+        ),
+    });
+    assert_eq!(fail_crypto.verify_kats().err().unwrap().into_inner(), 1);
+
+    let mut ok_crypto = UnverifiedCrypto::new(MockCrypto {
+        pass: true,
+        trng: HealthCheckedEntropy::new(
+            SeqTrng {
+                seq: &[10, 20, 30, 40],
+                idx: 0,
+                fail: false,
+            },
+            HealthTestConfig::NIST_NON_BINARY_DEFAULT,
+        ),
+    })
+    .verify_kats()
+    .unwrap();
+    let mut kbuf = [0u8; 4];
+    ok_crypto.fill_bytes(&mut kbuf).unwrap();
+    assert_eq!(kbuf, [10, 20, 30, 40]);
+}

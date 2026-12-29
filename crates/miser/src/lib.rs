@@ -24,6 +24,7 @@ pub mod battery;
 pub mod cadence;
 pub mod claim_window;
 pub mod clocks;
+pub mod crypto;
 pub mod dormant;
 pub mod handoff;
 pub mod lease;

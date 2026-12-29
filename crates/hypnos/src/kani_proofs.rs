@@ -122,3 +122,296 @@ fn proof_flash_adapter_geometry_and_checked_addr_overflow_fencing() {
         "u32 base_offset wraparound rejected"
     );
 }
+
+/// Proof #3: `SleepPinPlanner` polarity resolution (active-low FET `P0.14`),
+/// lease-aware GNSS `VRTC` retention (`P0.08`), open-drain HiZ release,
+/// duplicate pin non-mutation, and grounded-button (`GPIO21`/`K1`) push-pull exclusion.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_sleep_pin_planner_polarity_leases_and_no_button_contention() {
+    use miser::pins::PinNumber;
+    use miser::sleep_plan::WakePinKind;
+
+    use crate::sleep_planner::{
+        LeaseBit, LeaseMask, OutputSleepPolicy, PinDeclaration, SleepPinPlanError, SleepPinPlanner,
+    };
+
+    let active_high_fet: bool = kani::any();
+    let active_high_vrtc: bool = kani::any();
+    let active_high_exp: bool = kani::any();
+    let vrtc_leased: bool = kani::any();
+
+    let Some(vrtc_bit) = LeaseBit::new(0) else {
+        panic!("bit 0 valid");
+    };
+    let Some(btn_pin) = PinNumber::new(21) else {
+        panic!("pin 21 valid");
+    };
+    let Some(fet_pin) = PinNumber::new(14) else {
+        panic!("pin 14 valid");
+    };
+    let Some(vrtc_pin) = PinNumber::new(8) else {
+        panic!("pin 8 valid");
+    };
+    let Some(od_pin) = PinNumber::new(5) else {
+        panic!("pin 5 valid");
+    };
+    let Some(hiz_pin) = PinNumber::new(9) else {
+        panic!("pin 9 valid");
+    };
+
+    let mut planner = SleepPinPlanner::<8>::new();
+    assert!(planner
+        .declare(PinDeclaration::mcu_input_pull_up(
+            btn_pin,
+            Some(WakePinKind::UnconditionalExternal)
+        ))
+        .is_ok());
+    assert!(planner
+        .declare(PinDeclaration::mcu_output(
+            fet_pin,
+            active_high_fet,
+            OutputSleepPolicy::Deassert
+        ))
+        .is_ok());
+    assert!(planner
+        .declare(PinDeclaration::mcu_output(
+            vrtc_pin,
+            active_high_vrtc,
+            OutputSleepPolicy::AssertWhileLeased(vrtc_bit)
+        ))
+        .is_ok());
+    assert!(planner
+        .declare(PinDeclaration::mcu_open_drain(
+            od_pin,
+            OutputSleepPolicy::AssertWhileLeased(vrtc_bit)
+        ))
+        .is_ok());
+    assert!(planner.declare(PinDeclaration::mcu_hiz(hiz_pin)).is_ok());
+    assert!(planner
+        .declare(PinDeclaration::expander_output(
+            0,
+            1,
+            active_high_exp,
+            OutputSleepPolicy::AssertWhileLeased(vrtc_bit)
+        ))
+        .is_ok());
+
+    // Duplicate declaration of grounded button GPIO21 as push-pull MUST fail without mutation.
+    let before_len = planner.len();
+    let leases = if vrtc_leased {
+        LeaseMask::EMPTY.with(vrtc_bit)
+    } else {
+        LeaseMask::EMPTY
+    };
+    let Ok(before_planned) = planner.build(leases) else {
+        panic!("valid planner must build before dup");
+    };
+    let dup_res = planner.declare(PinDeclaration::mcu_output(
+        btn_pin,
+        true,
+        OutputSleepPolicy::KeepAsserted,
+    ));
+    assert!(dup_res == Err(SleepPinPlanError::DuplicateMcuPin(21)));
+    assert!(planner.len() == before_len);
+    kani::cover!(
+        true,
+        "duplicate grounded-button output declaration rejected"
+    );
+
+    let Ok(planned) = planner.build(leases) else {
+        panic!("valid planner must build");
+    };
+    assert!(planned.mcu_plan().sleep_hold_count == before_planned.mcu_plan().sleep_hold_count);
+    assert!(planned.mcu_plan().wake_input_count == before_planned.mcu_plan().wake_input_count);
+    assert!(planned.hiz_mask() == before_planned.hiz_mask());
+
+    // Grounded button (21) and HiZ pin (9) NEVER appear in MCU sleep_holds.
+    let holds = planned.mcu_plan().sleep_holds();
+    let mut found_fet = false;
+    let mut found_vrtc = false;
+    let mut found_od = false;
+    let mut i = 0usize;
+    while i < holds.len() {
+        if let Some(h) = holds[i] {
+            assert!(h.pin != 21);
+            assert!(h.pin != 9);
+            if h.pin == 14 {
+                assert!(h.high == !active_high_fet);
+                found_fet = true;
+            } else if h.pin == 8 {
+                assert!(h.high == (active_high_vrtc == vrtc_leased));
+                found_vrtc = true;
+            } else if h.pin == 5 {
+                // Open-drain only drives LOW when leased; never push-pull HIGH.
+                assert!(vrtc_leased && !h.high);
+                found_od = true;
+            }
+        }
+        i += 1;
+    }
+    assert!(found_fet && found_vrtc);
+    assert!(found_od == vrtc_leased);
+    assert!((planned.hiz_mask() & (1u64 << 9)) != 0);
+    assert!(((planned.hiz_mask() & (1u64 << 5)) != 0) == !vrtc_leased);
+
+    // Expander hold reflects polarity and lease state.
+    let exp_holds = planned.expander_holds();
+    assert!(exp_holds.len() == 1);
+    let Some(eh) = exp_holds[0] else {
+        panic!("expander hold present");
+    };
+    assert!(eh.expander == 0 && eh.bit == 1 && eh.high == (active_high_exp == vrtc_leased));
+
+    kani::cover!(!active_high_fet, "active-low FET deasserts HIGH");
+    kani::cover!(
+        vrtc_leased && active_high_vrtc,
+        "VRTC retained HIGH while leased"
+    );
+    kani::cover!(
+        !vrtc_leased,
+        "VRTC deasserted and open-drain released HiZ when unleased"
+    );
+}
+
+struct MockKaniBus {
+    hw: [u8; 2],
+    fail_next: bool,
+}
+
+impl crate::spi_cs::ExpanderBus for MockKaniBus {
+    type Error = u8;
+
+    fn write_port(&mut self, port: usize, value: u8) -> Result<(), u8> {
+        if self.fail_next {
+            return Err(0xE1);
+        }
+        self.hw[port] = value;
+        Ok(())
+    }
+}
+
+/// Proof #4: `ExpanderShadow<2>` + `SharedSpiCsGuard` all-CS-high init invariant,
+/// single-CS mutual exclusion, CS-pin protection in `set_pin`, and fail-closed I2C
+/// error rollback + recovery.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_expander_shadow_all_cs_high_mutual_exclusion_and_i2c_rollback() {
+    use crate::spi_cs::{CsError, ExpanderError, ExpanderPin, ExpanderShadow};
+
+    let init_out: [u8; 2] = kani::any();
+    let fail_init: bool = kani::any();
+    let fail_set: bool = kani::any();
+    let fail_acq1: bool = kani::any();
+    let fail_rel1: bool = kani::any();
+    let fail_rec: bool = kani::any();
+
+    let Some(ex_lora_cs) = ExpanderPin::new(0, 1) else {
+        panic!("valid pin");
+    };
+    let Some(ex_lcd_cs) = ExpanderPin::new(0, 2) else {
+        panic!("valid pin");
+    };
+    let Some(led_pin) = ExpanderPin::new(1, 0) else {
+        panic!("valid pin");
+    };
+    let cs_mask = [ex_lora_cs.mask() | ex_lcd_cs.mask(), 0u8];
+
+    let mut bus = MockKaniBus {
+        hw: [0; 2],
+        fail_next: fail_init,
+    };
+    let init_res = ExpanderShadow::init(&mut bus, init_out, cs_mask);
+    if fail_init {
+        assert!(init_res == Err(0xE1));
+        kani::cover!(true, "init fails closed on I2C error");
+        return;
+    }
+    let Ok(mut shadow) = init_res else {
+        panic!("init must succeed when bus healthy");
+    };
+
+    // Invariant 1: All CS bits HIGH in both hardware and shadow after init.
+    assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+    assert!(shadow.shadow_port(1) == Some(bus.hw[1]));
+    assert!((bus.hw[0] & cs_mask[0]) == cs_mask[0]);
+
+    // Invariant 2: set_pin cannot touch CS bits.
+    let before_hw = bus.hw;
+    assert!(shadow.set_pin(&mut bus, ex_lora_cs, false) == Err(ExpanderError::CsPinRequiresGuard));
+    assert!(bus.hw == before_hw);
+    assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+
+    // Invariant 3: set_pin on non-CS pin rolls back cleanly on I2C error.
+    bus.fail_next = fail_set;
+    let set_res = shadow.set_pin(&mut bus, led_pin, true);
+    assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+    assert!(shadow.shadow_port(1) == Some(bus.hw[1]));
+    if fail_set {
+        assert!(set_res == Err(ExpanderError::Bus(0xE1)));
+        kani::cover!(true, "set_pin I2C error leaves shadow synced with hw");
+    } else {
+        assert!(set_res == Ok(()));
+    }
+
+    // Invariant 4: acquire_cs rollback on I2C error, mutual exclusion on success.
+    let mut spi = 0u8;
+    bus.fail_next = fail_acq1;
+    let acq_and_rel = match shadow.acquire_cs(&mut bus, &mut spi, ex_lora_cs) {
+        Err(err) => Err(err),
+        Ok(guard) => {
+            assert!(!fail_acq1);
+            // Only EX_LORA_CS is LOW; EX_LCD_CS stays HIGH!
+            assert!((bus.hw[0] & ex_lora_cs.mask()) == 0);
+            assert!((bus.hw[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
+            // Invariant 5: release failure latches ReleaseFault, keeps shadow LOW == hw.
+            bus.fail_next = fail_rel1;
+            Ok(guard.release(&mut bus))
+        }
+    };
+    let rel_res = match acq_and_rel {
+        Err(err) => {
+            assert!(fail_acq1 && err == CsError::Bus(0xE1));
+            assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+            assert!((bus.hw[0] & cs_mask[0]) == cs_mask[0]);
+            assert!(shadow.active_cs().is_none());
+            kani::cover!(true, "acquire_cs I2C error rolls back cleanly");
+            return;
+        }
+        Ok(r) => r,
+    };
+    assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+    if fail_rel1 {
+        assert!(rel_res == Err(0xE1));
+        assert!(shadow.is_faulted());
+        assert!((bus.hw[0] & ex_lora_cs.mask()) == 0);
+        // Second CS MUST be refused while faulted (prevents dual-CS contention!).
+        bus.fail_next = false;
+        assert!(matches!(
+            shadow.acquire_cs(&mut bus, &mut spi, ex_lcd_cs),
+            Err(CsError::BusFaulted)
+        ));
+        assert!((bus.hw[0] & ex_lcd_cs.mask()) == ex_lcd_cs.mask());
+        kani::cover!(true, "release I2C failure fences second CS acquisition");
+
+        // Recovery restores all CS HIGH iff bus succeeds.
+        bus.fail_next = fail_rec;
+        let rec_res = shadow.recover_all_cs_high(&mut bus);
+        assert!(shadow.shadow_port(0) == Some(bus.hw[0]));
+        if fail_rec {
+            assert!(rec_res == Err(0xE1));
+            assert!(shadow.is_faulted());
+            kani::cover!(true, "recovery I2C failure keeps fault latched");
+        } else {
+            assert!(rec_res == Ok(()));
+            assert!(!shadow.is_faulted());
+            assert!((bus.hw[0] & cs_mask[0]) == cs_mask[0]);
+            kani::cover!(true, "recovery restores all-CS-high and clears fault");
+        }
+    } else {
+        assert!(rel_res == Ok(()));
+        assert!(!shadow.is_faulted());
+        assert!((bus.hw[0] & cs_mask[0]) == cs_mask[0]);
+        kani::cover!(true, "normal acquire + release cycle preserves all-CS-high");
+    }
+}

@@ -16,6 +16,8 @@ pub mod claim;
 pub mod flash;
 pub mod hal;
 pub mod runner;
+pub mod sleep_planner;
+pub mod spi_cs;
 
 #[cfg(kani)]
 mod kani_proofs;
