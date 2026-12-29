@@ -321,7 +321,7 @@ impl<'a, S: Obligations> Ready<'a, S> {
         let permit = admit(self.lock, plan, ctx, audit)?;
         bank::stage(self.owners, self.bank, clock)?;
         Ok(PreparedSleep {
-            bank: self.bank,
+            bank: Some(self.bank),
             plan,
             wake_after_ms,
             _permit: permit,
@@ -393,7 +393,7 @@ impl Drop for Guard {
 /// ```
 #[must_use]
 pub struct PreparedSleep<'a> {
-    bank: &'a mut dyn RtcWordBank,
+    bank: Option<&'a mut dyn RtcWordBank>,
     plan: &'a SleepPinPlan,
     _permit: DeepSleepPermit,
     wake_after_ms: Option<NonZeroU64>,
@@ -413,13 +413,99 @@ impl<'a> PreparedSleep<'a> {
 
     fn publish(self) -> Result<(), Error> {
         self.guard.disarm();
-        bank::publish(self.bank)
+        match self.bank {
+            Some(bank) => bank::publish(bank),
+            None => Ok(()),
+        }
     }
 
     /// Call after all fallible hardware preflight. The callback must enter
     /// hardware sleep immediately, with no intervening application work.
     pub fn enter(self, terminal: impl FnOnce() -> Infallible) -> Result<Infallible, Error> {
         self.publish().map(|()| terminal())
+    }
+}
+
+/// Exclusive sleep-lock handoff for boards that manage no `miser::handoff`
+/// RTC retention obligations (zero dummy bank or owner tuple).
+///
+/// Enforces the same compile-time non-overlap between [`Self::awake`] and
+/// [`Self::prepare`] / [`Self::prepare_shutdown`] as [`Ready`], minting the
+/// same [`WakeAccess`], [`PreparedSleep`], and [`PreparedShutdown`] tokens.
+///
+/// ```compile_fail,E0499
+/// use miser::{handoff::*, sleep_lock::{DeepSleepWakeContext, SleepLock}, sleep_plan::SleepPinPlan, dormant::IdleAuditReport};
+/// fn overlap(lock: &mut SleepLock, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+///     let mut r = Ready::boot_stateless(lock);
+///     let awake = r.awake();
+///     let _attempt = r.prepare_shutdown(p, c, IdleAuditReport::default());
+///     let _ = awake.lock();
+/// }
+/// ```
+/// ```
+/// use miser::{handoff::*, sleep_lock::{DeepSleepWakeContext, SleepLock}, sleep_plan::SleepPinPlan, dormant::IdleAuditReport};
+/// fn sequential(lock: &mut SleepLock, p: &SleepPinPlan, c: DeepSleepWakeContext) {
+///     let mut r = Ready::boot_stateless(lock);
+///     let awake = r.awake();
+///     assert!(awake.lock().can_deep_sleep());
+///     if let Ok(prepared) = r.prepare_shutdown(p, c, IdleAuditReport::default()) {
+///         prepared.abort();
+///     }
+/// }
+/// ```
+#[must_use]
+pub struct StatelessReady<'a> {
+    lock: &'a mut SleepLock,
+}
+
+impl<'a> Ready<'a, ()> {
+    /// Enter an exclusive awake/sleep handoff session with no `miser::handoff`
+    /// RTC retention obligations (zero dummy bank or owner tuple).
+    pub fn boot_stateless(lock: &'a mut SleepLock) -> StatelessReady<'a> {
+        StatelessReady { lock }
+    }
+}
+
+impl<'a> StatelessReady<'a> {
+    /// Borrow [`WakeAccess`] for awake runtime tasks; must be dropped before
+    /// [`Self::prepare`] or [`Self::prepare_shutdown`].
+    pub fn awake(&mut self) -> WakeAccess<'_> {
+        WakeAccess { lock: self.lock }
+    }
+
+    /// Admit a timed or untimed deep sleep without an RTC checkpoint bank.
+    pub fn prepare<'s>(
+        &'s mut self,
+        plan: &'s SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+        audit: IdleAuditReport,
+        wake_after_ms: Option<NonZeroU64>,
+    ) -> Result<PreparedSleep<'s>, Error> {
+        if ctx.allow_power_latch_shutdown || ctx.timer_armed != wake_after_ms.is_some() {
+            return Err(Error::InvalidPlan);
+        }
+        let permit = admit(self.lock, plan, ctx, audit)?;
+        Ok(PreparedSleep {
+            bank: None,
+            plan,
+            wake_after_ms,
+            _permit: permit,
+            guard: Guard,
+        })
+    }
+
+    /// Admit a System OFF or power-latch shutdown.
+    pub fn prepare_shutdown<'s>(
+        &'s mut self,
+        plan: &'s SleepPinPlan,
+        ctx: DeepSleepWakeContext,
+        audit: IdleAuditReport,
+    ) -> Result<PreparedShutdown<'s>, Error> {
+        if ctx.timer_armed || (plan.can_release_power_latch() && !ctx.allow_power_latch_shutdown) {
+            return Err(Error::InvalidPlan);
+        }
+        let _permit = admit(self.lock, plan, ctx, audit)?;
+        Ok(PreparedShutdown { plan, guard: Guard })
     }
 }
 

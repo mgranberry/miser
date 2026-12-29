@@ -18,20 +18,26 @@ enum OverlapStatus {
 }
 
 /// Cancellation-safe RAII guard ensuring a switched battery divider turns off on return or drop.
-struct DividerCleanup<Off: FnOnce()> {
-    off: Option<Off>,
+struct DividerCleanup<F: FnMut(bool)> {
+    set_divider: F,
+    enabled: bool,
 }
 
-impl<Off: FnOnce()> DividerCleanup<Off> {
-    fn new(off: Off) -> Self {
-        Self { off: Some(off) }
+impl<F: FnMut(bool)> DividerCleanup<F> {
+    fn enable(mut set_divider: F) -> Self {
+        set_divider(true);
+        Self {
+            set_divider,
+            enabled: true,
+        }
     }
 }
 
-impl<Off: FnOnce()> Drop for DividerCleanup<Off> {
+impl<F: FnMut(bool)> Drop for DividerCleanup<F> {
     fn drop(&mut self) {
-        if let Some(off) = self.off.take() {
-            off();
+        if self.enabled {
+            (self.set_divider)(false);
+            self.enabled = false;
         }
     }
 }
@@ -568,23 +574,21 @@ where
 /// Run an async switched-divider SAR ADC read under `SleepLock::acquire_no_light_sleep()`.
 ///
 /// Decoupled from quiet-window OCV policy: requires only `NoLightSleep` so the APB/ADC domain
-/// stays powered across `settle_delay` and `read_mv`, while RAII `Drop` guarantees the switched
-/// divider turns off unconditionally on return, `None`, or future cancellation.
-pub async fn run_divider_adc_guarded<On, Off, Fut, Out>(
+/// stays powered across `settle_delay` and `read_adc`, while RAII `Drop` guarantees
+/// `set_divider(false)` runs unconditionally on return or future cancellation (no `RefCell`
+/// needed at call sites).
+pub async fn run_divider_adc_guarded<Div, Fut, Out>(
     access: &WakeAccess<'_>,
     settle_delay: Duration,
-    divider_on: On,
-    divider_off: Off,
+    set_divider: Div,
     read_adc: Fut,
 ) -> Result<Out, SleepLockCapacityError>
 where
-    On: FnOnce(),
-    Off: FnOnce(),
+    Div: FnMut(bool),
     Fut: Future<Output = Out>,
 {
     let _adc_guard = access.lock().acquire_no_light_sleep()?;
-    divider_on();
-    let _divider = DividerCleanup::new(divider_off);
+    let _divider = DividerCleanup::enable(set_divider);
     if settle_delay.as_ticks() > 0 {
         Timer::after(settle_delay).await;
     }
@@ -595,25 +599,23 @@ where
 ///
 /// Revalidates live `(load_active, load_seq)` via `read_load` **before** enabling the divider,
 /// **after** `settle_delay`, and **after** `read_mv.await`:
-/// - Rejects without touching `batt_en` or `SleepLock` if a load or holdoff is active up front.
+/// - Rejects without touching `set_divider` or `SleepLock` if a load or holdoff is active up front.
 /// - If any sibling TX/EPD load starts (or starts and finishes, advancing `load_seq`, including
 ///   across `u16::MAX -> 0` wrap) during divider settling or ADC conversion, syncs `sampler` and
 ///   discards the contaminated reading without updating EMA or successful-sample cadence.
-/// - Cancelling the future at any `.await` turns off the divider via `DividerCleanup` and
+/// - Cancelling the future at any `.await` calls `set_divider(false)` via `DividerCleanup` and
 ///   releases `NoLightSleep` without mutating `sampler`.
-pub async fn run_battery_ocv_guarded<LoadFn, On, Off, Fut>(
+pub async fn run_battery_ocv_guarded<LoadFn, Div, Fut>(
     access: &WakeAccess<'_>,
     sampler: &mut BatterySamplerPolicy,
     read_load: LoadFn,
     settle_delay: Duration,
-    divider_on: On,
-    divider_off: Off,
+    set_divider: Div,
     read_mv: Fut,
 ) -> Result<Option<u16>, SleepLockCapacityError>
 where
     LoadFn: Fn() -> (bool, u16),
-    On: FnOnce(),
-    Off: FnOnce(),
+    Div: FnMut(bool),
     Fut: Future<Output = Option<u16>>,
 {
     let start_ms = Instant::now().as_millis();
@@ -624,8 +626,7 @@ where
     }
 
     let _adc_guard = access.lock().acquire_no_light_sleep()?;
-    divider_on();
-    let _divider = DividerCleanup::new(divider_off);
+    let _divider = DividerCleanup::enable(set_divider);
     if settle_delay.as_ticks() > 0 {
         Timer::after(settle_delay).await;
     }

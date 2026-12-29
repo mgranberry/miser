@@ -1039,8 +1039,7 @@ fn hypnos_runner_live_headroom_ages_skipped_hook_and_divider_guard_cleans_up_on_
             let mut fut = core::pin::pin!(run_divider_adc_guarded(
                 &awake.access,
                 Duration::from_ticks(0),
-                || divider_on_state.set(true),
-                || divider_on_state.set(false),
+                |on| divider_on_state.set(on),
                 NeverReady,
             ));
             let waker = Waker::noop();
@@ -1120,8 +1119,7 @@ fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel(
         &mut sampler,
         || (load_active.get(), load_seq.get()),
         Duration::from_millis(1),
-        || divider_on.set(true),
-        || divider_on.set(false),
+        |on| divider_on.set(on),
         async {
             read_invoked.set(true);
             // Simulate a brief TX starting & finishing mid-conversion (wrapping u16::MAX -> 0).
@@ -1156,8 +1154,7 @@ fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel(
             &mut sampler2,
             || (load_active.get(), load_seq.get()),
             Duration::from_millis(6),
-            || divider_on.set(true),
-            || divider_on.set(false),
+            |on| divider_on.set(on),
             async {
                 read_invoked.set(true);
                 Some(3_400)
@@ -1191,8 +1188,7 @@ fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel(
             &mut sampler3,
             || (load_active.get(), load_seq.get()),
             Duration::from_millis(20),
-            || divider_on.set(true),
-            || divider_on.set(false),
+            |on| divider_on.set(on),
             async { Some(3_900) },
         );
         let cancel_fut = embassy_time::Timer::after(Duration::from_millis(2));
@@ -1202,19 +1198,19 @@ fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel(
     assert!(awake.access.lock().can_light_sleep());
     assert_eq!(sampler3.ema_mv(), None);
 
-    // 4. Clean quiet sample succeeds and updates EMA.
+    // 4. Clean quiet sample succeeds with a plain `&mut bool` (no `Cell`/`RefCell`) and updates EMA.
+    let mut plain_divider_pin = false;
     let res4 = block_on(run_battery_ocv_guarded(
         &awake.access,
         &mut sampler3,
         || (load_active.get(), load_seq.get()),
         Duration::from_millis(1),
-        || divider_on.set(true),
-        || divider_on.set(false),
+        |on| plain_divider_pin = on,
         async { Some(3_980) },
     ))
     .unwrap();
     assert_eq!(res4, Some(3_980));
     assert_eq!(sampler3.ema_mv(), Some(3_980));
-    assert!(!divider_on.get());
+    assert!(!plain_divider_pin);
     assert!(awake.access.lock().can_light_sleep());
 }
