@@ -1,12 +1,25 @@
-//! One-shot handoff across a reset boundary. Reserve a dedicated bank. Its first
-//! word stays invalid during normal operation and until the terminal sleep call.
-//! The board supplies the reset cause and a conservative RTC time in milliseconds.
-//! A clock epoch must change on any discontinuity, including counter wrap.
-//! Use Unknown if the board cannot establish continuity.
+//! One-shot handoff across a reset boundary and structural [`SleepHold`] / [`VolatileState`]
+//! folding (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! The bank must provide exclusive, ordered, durable word writes. Checksums detect
-//! accidental corruption. They do not authenticate storage or prevent replay of a
-//! whole bank by an external writer.
+//! ## Which primitive should I use?
+//! - **Fold volatile deadlines/leases into a sleep-hold verdict**: [`SleepHold::{Idle, Discardable, HoldWarmSram}`]
+//!   (`join`, `can_deep_sleep`, `blocks_destructive_sleep`) + [`VolatileState::poll_volatile`].
+//! - **Boot-bound RTC handoff & deep-sleep/shutdown gating**: [`Ready::boot`], [`Ready::prepare`],
+//!   [`Ready::prepare_shutdown`] with [`SleepObligation`] (`crate::retention::RtcStorable`,
+//!   `crate::sleep_plan::{SleepPinPlan, PowerLatchMode}`, `crate::dormant::IdleAuditReport::default()`).
+//!   For power-latch shutdown, set `ctx.allow_power_latch_shutdown = true` and `ctx.timer_armed = false`.
+//!
+//! ```
+//! use miser::handoff::SleepHold;
+//!
+//! let hold = SleepHold::Idle.join(SleepHold::Discardable);
+//! assert!(hold.can_deep_sleep());
+//! assert!(hold.join(SleepHold::HoldWarmSram).blocks_destructive_sleep());
+//! ```
+//!
+//! Reserve a dedicated [`RtcWordBank`] whose first word stays invalid until the terminal sleep
+//! call. The board supplies [`Boot`] and conservative RTC time; a clock epoch must change on any
+//! discontinuity. Checksums detect corruption, not external replay.
 
 use crate::dormant::IdleAuditReport;
 use crate::retention::{RetentionError, RtcStorable, RtcWordBank};
@@ -18,6 +31,94 @@ use core::num::NonZeroU64;
 mod bank;
 mod records;
 pub use records::{Obligations, Record};
+
+/// Structural volatile sleep-hold lattice folded across an owner's fields.
+///
+/// Ordered from least restrictive (`Idle`) to most restrictive (`HoldWarmSram`):
+/// - `Idle`: nothing volatile active; safe for destructive `DeepSleep` / `Shutdown`.
+/// - `Discardable`: only discardable slot opportunities armed; safe to lose SRAM if
+///   retained sleep obligations reconstruct schedule state on wake.
+/// - `HoldWarmSram`: live mandatory deadline, unsubmitted backpressure retry, or open /
+///   pending-reap resource lease; MUST hold `WarmSleep` SRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum SleepHold {
+    #[default]
+    Idle = 0,
+    Discardable = 1,
+    HoldWarmSram = 2,
+}
+
+impl SleepHold {
+    /// Structural lattice join (`max`).
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// `true` when SRAM-losing `DeepSleep` / `Shutdown` is permitted.
+    pub const fn can_deep_sleep(self) -> bool {
+        !matches!(self, Self::HoldWarmSram)
+    }
+
+    /// `true` when destructive sleep must be blocked to preserve volatile obligations.
+    pub const fn blocks_destructive_sleep(self) -> bool {
+        matches!(self, Self::HoldWarmSram)
+    }
+}
+
+/// Static structural fold over an owner's volatile fields (`DeadlineSlot`, `WindowLease`).
+///
+/// Implement by destructuring `let Self { ... } = self;` so every volatile field is
+/// polled for backpressure retries and joined into one `SleepHold` decision with zero
+/// central registries or dynamic dispatch.
+///
+/// # Examples
+///
+/// Compile-checked structural retry + sleep-hold fold across an owner's fields:
+/// ```
+/// use miser::handoff::{SleepHold, VolatileState};
+/// use miser::lease::WindowLease;
+/// use miser::timer::DeadlineSlot;
+///
+/// struct MockSink { accept: bool }
+///
+/// struct UplinkFsm {
+///     ack_timer: DeadlineSlot<u8>,
+///     rx_window: WindowLease<u8, u16>,
+///     sent_packets: u32,
+/// }
+///
+/// impl VolatileState<MockSink> for UplinkFsm {
+///     fn poll_volatile(&mut self, now_ms: u64, sink: &mut MockSink) -> SleepHold {
+///         // Destructuring forces a compile error if a new timer/lease field is added later:
+///         let Self { ack_timer, rx_window, sent_packets: _ } = self;
+///         let h_ack = ack_timer.poll_retry(now_ms, |_, _| sink.accept);
+///         let h_win = rx_window.poll_reap(|lease| if sink.accept { Ok(()) } else { Err(lease) });
+///         h_ack.join(h_win)
+///     }
+/// }
+///
+/// let mut fsm = UplinkFsm {
+///     ack_timer: DeadlineSlot::new(),
+///     rx_window: WindowLease::idle(),
+///     sent_packets: 0,
+/// };
+/// let mut sink = MockSink { accept: false };
+/// assert!(!fsm.ack_timer.arm_hold(100, 500, 1, |_, _| sink.accept));
+/// assert!(!fsm.poll_volatile(150, &mut sink).can_deep_sleep());
+///
+/// sink.accept = true;
+/// assert_eq!(fsm.poll_volatile(150, &mut sink), SleepHold::HoldWarmSram);
+/// assert!(fsm.ack_timer.take_due(500, 1));
+/// assert!(fsm.poll_volatile(500, &mut sink).can_deep_sleep());
+/// ```
+pub trait VolatileState<Sink> {
+    fn poll_volatile(&mut self, now_ms: u64, sink: &mut Sink) -> SleepHold;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clock {

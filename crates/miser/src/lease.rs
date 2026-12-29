@@ -1,5 +1,28 @@
-//! RAII exclusive ownership leases with `#![forbid(unsafe_code)]`.
+//! RAII exclusive ownership leases, linear [`LeaseSlot<L>`], and timed [`WindowLease<K, L>`]
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//!
+//! ## Which primitive should I use?
+//! - **Timed hardware/radio/rail lease with fallible close/reap**: [`WindowLease::idle()`] +
+//!   [`WindowLease::open_until(until_ms, key, push_timer, open)`](WindowLease::open_until)
+//!   *(note: `until_ms` first, `key` second; `open` returns `Result<L, (ArmedTimerGuard<K>, E)>`)*,
+//!   [`WindowLease::close_if_due`], [`WindowLease::poll_reap`], [`WindowLease::force_close`].
+//! - **Non-timed linear token slot (bans bare `*slot = None`)**: [`LeaseSlot::empty()`] +
+//!   [`LeaseSlot::install_empty`] / [`LeaseSlot::take_for_reap`].
+//! - **Exclusive bus/peripheral borrow**: [`ExclusiveOwner`] / [`LocalExclusiveOwner`] /
+//!   [`PortableExclusiveOwner`] / [`AtomicSlotGuard`].
+//!
+//! ```
+//! use miser::lease::{WindowLease, WindowOpenError};
+//!
+//! let mut win: WindowLease<u8, u32> = WindowLease::idle();
+//! win.open_until::<()>(500, 1, |_, _| true, |g| { let _ = g.consume(); Ok(7) }).unwrap();
+//! assert_eq!(win.active_key(), Some(1));
+//! assert!(win.close_if_due(500, 1, |lease| { assert_eq!(lease, 7); Ok(()) }));
+//! assert!(win.is_idle());
+//! ```
 
+use crate::handoff::SleepHold;
+use crate::timer::ArmedTimerGuard;
 use core::cell::Cell;
 use core::marker::PhantomData;
 #[cfg(target_has_atomic = "32")]
@@ -361,5 +384,369 @@ impl AtomicSlotLease<'_> {
 impl Drop for AtomicSlotLease<'_> {
     fn drop(&mut self) {
         self.guard.release_generation(self.generation);
+    }
+}
+
+/// Private-field lease holder banning bare `*slot = None` drops (closing Rust's affine-drop hole).
+///
+/// In `test`, `debug_assertions`, and `kani` builds, dropping an occupied `LeaseSlot` without
+/// explicitly calling [`Self::take_for_reap`] panics immediately (zero release binary cost).
+///
+/// Directly clearing the private `inner` field fails to compile:
+/// ```compile_fail
+/// use miser::lease::LeaseSlot;
+/// let mut slot = LeaseSlot::occupied(7u8);
+/// slot.inner = None;
+/// ```
+///
+/// Compiling twin (explicit extraction via `take_for_reap`):
+/// ```
+/// use miser::lease::LeaseSlot;
+/// let mut slot = LeaseSlot::occupied(7u8);
+/// assert_eq!(slot.take_for_reap(), Some(7u8));
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeaseSlot<L> {
+    inner: Option<L>,
+}
+
+impl<L> Default for LeaseSlot<L> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<L> LeaseSlot<L> {
+    pub const fn empty() -> Self {
+        Self { inner: None }
+    }
+
+    pub const fn occupied(lease: L) -> Self {
+        Self { inner: Some(lease) }
+    }
+
+    pub const fn is_occupied(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub const fn as_ref(&self) -> Option<&L> {
+        self.inner.as_ref()
+    }
+
+    pub fn as_mut(&mut self) -> Option<&mut L> {
+        self.inner.as_mut()
+    }
+
+    /// Install `lease` only when empty; returns `Err(lease)` unchanged if already occupied.
+    pub fn install_empty(&mut self, lease: L) -> Result<(), L> {
+        if self.inner.is_some() {
+            return Err(lease);
+        }
+        self.inner = Some(lease);
+        Ok(())
+    }
+
+    /// Extract the live lease so the caller can explicitly reap/restore its hardware state.
+    #[must_use = "extracted lease must be reaped or re-installed"]
+    pub fn take_for_reap(&mut self) -> Option<L> {
+        self.inner.take()
+    }
+
+    /// Replace any previously stored lease and return the displaced lease so it cannot drop silently.
+    #[must_use = "any replaced lease must be explicitly reaped"]
+    pub fn replace_after_reap(&mut self, next: L) -> Option<L> {
+        self.inner.replace(next)
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl<L> Drop for LeaseSlot<L> {
+    fn drop(&mut self) {
+        assert!(
+            self.inner.is_none(),
+            "LeaseSlot dropped while occupied — call take_for_reap() before dropping"
+        );
+    }
+}
+
+/// Typed failure returned by [`WindowLease::open_until`] with zero state mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOpenError<E> {
+    /// Window is already `Open` or `PendingReap`.
+    Busy,
+    /// Host timer queue rejected the pre-armed close timer before `open` ran.
+    CloseTimerRejected,
+    /// `open` failed after pre-arming the close timer; the `ArmedTimerGuard` was auto-disarmed.
+    OpenFailed(E),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowPhase<K, L> {
+    Idle,
+    Open {
+        until_ms: u64,
+        key: K,
+        lease: LeaseSlot<L>,
+    },
+    PendingReap {
+        lease: LeaseSlot<L>,
+    },
+}
+
+/// Self-closing timed resource window composing [`ArmedTimerGuard`] and [`LeaseSlot`].
+///
+/// Guarantees:
+/// 1. Pre-arms the close timer *before* calling `open(guard)`, auto-disarming `guard` if `open` fails.
+/// 2. Fences early, stale-key, and duplicate close callbacks.
+/// 3. Retains `PendingReap(L)` (and `SleepHold::HoldWarmSram`) if `reap` fails under backpressure,
+///    retrying cleanly via [`Self::poll_reap`].
+/// 4. Trips the debug/test/Kani linear drop-bomb if dropped while `Open` or `PendingReap`.
+///
+/// # When to use
+/// - Any Layer-2 timed radio RX window, PHY lease, sensor rail, or temporary clock/sleep hold
+///   whose teardown (`reap`) can fail when an output command queue is full.
+///
+/// # Examples
+///
+/// Pre-armed window surviving backpressure during teardown (`PendingReap` -> `poll_reap`):
+/// ```
+/// use miser::handoff::SleepHold;
+/// use miser::lease::{WindowLease, WindowOpenError};
+///
+/// #[derive(Debug, PartialEq, Eq)]
+/// struct RadioRxLease(u8);
+///
+/// let mut win: WindowLease<u32, RadioRxLease> = WindowLease::idle();
+///
+/// // 1. Close timer pre-armed at 1_000 ms for burst 7 before opening the RX lease:
+/// win.open_until(
+///     1_000,
+///     7,
+///     |at, id| at == 1_000 && id == 7,
+///     |guard| {
+///         let (_at, _id) = guard.consume();
+///         Ok::<_, (_, ())>(RadioRxLease(3))
+///     },
+/// )
+/// .unwrap();
+///
+/// // 2. Early or wrong-burst close callbacks are ignored:
+/// assert!(!win.close_if_due(999, 7, |_| Ok(())));
+/// assert!(!win.close_if_due(1_000, 6, |_| Ok(())));
+///
+/// // 3. Due at 1_000 ms, but output queue is full so restoring base RX fails -> `PendingReap`:
+/// assert!(!win.close_if_due(1_000, 7, Err));
+/// assert!(win.is_pending_reap());
+/// assert_eq!(win.sleep_hold(), SleepHold::HoldWarmSram);
+///
+/// // 4. Next maintenance poll drains `PendingReap` once the queue has room:
+/// let mut restored_phy = None;
+/// assert_eq!(
+///     win.poll_reap(|lease| { restored_phy = Some(lease.0); Ok(()) }),
+///     SleepHold::Idle,
+/// );
+/// assert_eq!(restored_phy, Some(3));
+/// assert!(win.is_idle());
+/// ```
+///
+/// Cloning a `WindowLease` fails to compile (`!Clone`):
+/// ```compile_fail
+/// use miser::lease::WindowLease;
+/// fn require_clone<T: Clone>(_: T) {}
+/// let win: WindowLease<u8, u16> = WindowLease::idle();
+/// require_clone(win);
+/// ```
+///
+/// Compiling twin (`open_until` -> `close_if_due`):
+/// ```
+/// use miser::lease::WindowLease;
+/// let mut win: WindowLease<u8, u16> = WindowLease::idle();
+/// win.open_until(500, 1, |_, _| true, |g| { let _ = g.consume(); Ok::<_, (_, ())>(42u16) }).unwrap();
+/// assert!(win.close_if_due(500, 1, |lease| { assert_eq!(lease, 42); Ok(()) }));
+/// assert!(win.is_idle());
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindowLease<K, L> {
+    phase: WindowPhase<K, L>,
+}
+
+impl<K, L> Default for WindowLease<K, L> {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl<K, L> WindowLease<K, L> {
+    pub const fn idle() -> Self {
+        Self {
+            phase: WindowPhase::Idle,
+        }
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.phase, WindowPhase::Idle)
+    }
+
+    pub const fn is_open(&self) -> bool {
+        matches!(self.phase, WindowPhase::Open { .. })
+    }
+
+    pub const fn is_pending_reap(&self) -> bool {
+        matches!(self.phase, WindowPhase::PendingReap { .. })
+    }
+
+    pub const fn until_ms(&self) -> Option<u64> {
+        match self.phase {
+            WindowPhase::Open { until_ms, .. } => Some(until_ms),
+            _ => None,
+        }
+    }
+
+    pub fn lease(&self) -> Option<&L> {
+        match &self.phase {
+            WindowPhase::Open { lease, .. } | WindowPhase::PendingReap { lease } => lease.as_ref(),
+            WindowPhase::Idle => None,
+        }
+    }
+
+    pub fn lease_mut(&mut self) -> Option<&mut L> {
+        match &mut self.phase {
+            WindowPhase::Open { lease, .. } | WindowPhase::PendingReap { lease } => lease.as_mut(),
+            WindowPhase::Idle => None,
+        }
+    }
+
+    /// `SleepHold::Idle` only when `Idle`; both `Open` and `PendingReap` hold `WarmSleep` SRAM.
+    pub const fn sleep_hold(&self) -> SleepHold {
+        match self.phase {
+            WindowPhase::Idle => SleepHold::Idle,
+            WindowPhase::Open { .. } | WindowPhase::PendingReap { .. } => SleepHold::HoldWarmSram,
+        }
+    }
+
+    /// Retry reaping a `PendingReap` lease and return the updated [`SleepHold`].
+    pub fn poll_reap(&mut self, reap: impl FnOnce(L) -> Result<(), L>) -> SleepHold {
+        let WindowPhase::PendingReap { lease } = &mut self.phase else {
+            return self.sleep_hold();
+        };
+        let Some(live) = lease.take_for_reap() else {
+            self.phase = WindowPhase::Idle;
+            return SleepHold::Idle;
+        };
+        match reap(live) {
+            Ok(()) => self.phase = WindowPhase::Idle,
+            Err(retry_lease) => {
+                let _ = lease.install_empty(retry_lease);
+            }
+        }
+        self.sleep_hold()
+    }
+
+    /// Attempt to close/reap immediately from `Open` or `PendingReap` (returns `true` if now `Idle`).
+    pub fn force_close(&mut self, reap: impl FnOnce(L) -> Result<(), L>) -> bool {
+        let live = match &mut self.phase {
+            WindowPhase::Idle => return true,
+            WindowPhase::Open { lease, .. } | WindowPhase::PendingReap { lease } => {
+                lease.take_for_reap()
+            }
+        };
+        let Some(live) = live else {
+            self.phase = WindowPhase::Idle;
+            return true;
+        };
+        match reap(live) {
+            Ok(()) => {
+                self.phase = WindowPhase::Idle;
+                true
+            }
+            Err(retry_lease) => {
+                self.phase = WindowPhase::PendingReap {
+                    lease: LeaseSlot::occupied(retry_lease),
+                };
+                false
+            }
+        }
+    }
+
+    /// Infallible teardown for `cold_boot()` / `reset()` paths.
+    pub fn force_close_infallible(&mut self, reap: impl FnOnce(L)) {
+        let live = match &mut self.phase {
+            WindowPhase::Idle => return,
+            WindowPhase::Open { lease, .. } | WindowPhase::PendingReap { lease } => {
+                lease.take_for_reap()
+            }
+        };
+        self.phase = WindowPhase::Idle;
+        if let Some(live) = live {
+            reap(live);
+        }
+    }
+}
+
+impl<K: Copy + Eq, L> WindowLease<K, L> {
+    pub const fn active_key(&self) -> Option<K> {
+        match self.phase {
+            WindowPhase::Open { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Pre-arm close timer `(until_ms, key)` and only then call `open(guard)`.
+    ///
+    /// If `open` returns `Err((guard, err))`, `guard` is automatically disarmed via
+    /// `disarm_on_rollback()` and the window stays `Idle`.
+    pub fn open_until<E>(
+        &mut self,
+        until_ms: u64,
+        key: K,
+        push_close_timer: impl FnOnce(u64, K) -> bool,
+        open: impl FnOnce(ArmedTimerGuard<K>) -> Result<L, (ArmedTimerGuard<K>, E)>,
+    ) -> Result<(), WindowOpenError<E>> {
+        if !self.is_idle() {
+            return Err(WindowOpenError::Busy);
+        }
+        let Some(guard) = ArmedTimerGuard::arm_timer(until_ms, key, push_close_timer) else {
+            return Err(WindowOpenError::CloseTimerRejected);
+        };
+        match open(guard) {
+            Ok(lease) => {
+                self.phase = WindowPhase::Open {
+                    until_ms,
+                    key,
+                    lease: LeaseSlot::occupied(lease),
+                };
+                Ok(())
+            }
+            Err((guard, err)) => {
+                guard.disarm_on_rollback();
+                Err(WindowOpenError::OpenFailed(err))
+            }
+        }
+    }
+
+    /// Close the window if `Open` with matching `key` and `now_ms >= until_ms`.
+    ///
+    /// Returns `true` iff the close callback was accepted and `reap` succeeded (`Idle`).
+    /// If `reap` returns `Err(lease)`, retains `PendingReap(lease)` for [`Self::poll_reap`]
+    /// and returns `false`.
+    #[must_use]
+    pub fn close_if_due(
+        &mut self,
+        now_ms: u64,
+        key: K,
+        reap: impl FnOnce(L) -> Result<(), L>,
+    ) -> bool {
+        let is_due = matches!(
+            self.phase,
+            WindowPhase::Open {
+                until_ms,
+                key: active_key,
+                ..
+            } if active_key == key && now_ms >= until_ms
+        );
+        if !is_due {
+            return false;
+        }
+        self.force_close(reap)
     }
 }

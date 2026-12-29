@@ -57,9 +57,8 @@ pub enum PinError {
 /// Bounded set enforcing GPIO pin uniqueness while ignoring [`PIN_UNUSED`] in O(1) scalar time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinReservationSet<const N: usize> {
-    lo: u128,
-    hi: u128,
-    len: usize,
+    bits: [u32; 8],
+    len: u8,
 }
 
 impl<const N: usize> Default for PinReservationSet<N> {
@@ -71,14 +70,13 @@ impl<const N: usize> Default for PinReservationSet<N> {
 impl<const N: usize> PinReservationSet<N> {
     pub const fn new() -> Self {
         Self {
-            lo: 0,
-            hi: 0,
+            bits: [0; 8],
             len: 0,
         }
     }
 
     pub const fn count(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub const fn contains(&self, pin: u8) -> bool {
@@ -92,11 +90,9 @@ impl<const N: usize> PinReservationSet<N> {
     #[inline]
     pub const fn contains_pin(&self, pin: PinNumber) -> bool {
         let raw = pin.raw();
-        if raw < 128 {
-            ((self.lo >> raw) & 1) != 0
-        } else {
-            ((self.hi >> (raw - 128)) & 1) != 0
-        }
+        let word = (raw >> 5) as usize;
+        let bit = raw & 31;
+        ((self.bits[word] >> bit) & 1) != 0
     }
 
     /// Reserves a typed `Option<PinNumber>` (`None` is treated as [`PIN_UNUSED`]).
@@ -107,15 +103,13 @@ impl<const N: usize> PinReservationSet<N> {
         if self.contains_pin(p) {
             return Err(PinError::DuplicatePin(p.raw()));
         }
-        if self.len >= N {
+        if (self.len as usize) >= N {
             return Err(PinError::ReservationTableFull);
         }
         let raw = p.raw();
-        if raw < 128 {
-            self.lo |= 1u128 << raw;
-        } else {
-            self.hi |= 1u128 << (raw - 128);
-        }
+        let word = (raw >> 5) as usize;
+        let bit = raw & 31;
+        self.bits[word] |= 1u32 << bit;
         self.len += 1;
         Ok(())
     }
@@ -126,8 +120,7 @@ impl<const N: usize> PinReservationSet<N> {
     }
 
     pub fn clear(&mut self) {
-        self.lo = 0;
-        self.hi = 0;
+        self.bits = [0; 8];
         self.len = 0;
     }
 }

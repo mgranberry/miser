@@ -31,29 +31,45 @@ pub enum RadioCadenceState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RadioCadencePhase {
+    Idle = 0,
+    Active = 1,
+    Grace = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RadioCadence {
+    grace_until_ms: u64,
     config: RadioCadenceConfig,
-    state: RadioCadenceState,
+    phase: RadioCadencePhase,
 }
 
 impl RadioCadence {
     pub const fn new(config: RadioCadenceConfig) -> Self {
         Self {
+            grace_until_ms: 0,
             config,
-            state: RadioCadenceState::Idle,
+            phase: RadioCadencePhase::Idle,
         }
     }
 
     pub const fn state(&self) -> RadioCadenceState {
-        self.state
+        match self.phase {
+            RadioCadencePhase::Idle => RadioCadenceState::Idle,
+            RadioCadencePhase::Active => RadioCadenceState::Active,
+            RadioCadencePhase::Grace => RadioCadenceState::Grace {
+                until_ms: self.grace_until_ms,
+            },
+        }
     }
 
     /// Returns the millisecond deadline at which [`RadioCadenceState::Grace`]
     /// relaxes to [`RadioCadenceState::Idle`], if currently in grace.
     pub const fn grace_deadline_ms(&self) -> Option<u64> {
-        match self.state {
-            RadioCadenceState::Grace { until_ms } => Some(until_ms),
-            RadioCadenceState::Idle | RadioCadenceState::Active => None,
+        match self.phase {
+            RadioCadencePhase::Grace => Some(self.grace_until_ms),
+            RadioCadencePhase::Idle | RadioCadencePhase::Active => None,
         }
     }
 
@@ -62,47 +78,41 @@ impl RadioCadence {
     /// to [`RadioCadenceState::Idle`].
     pub fn is_high_energy(&mut self, now_ms: u64) -> bool {
         let _ = self.poll_interval_ms(now_ms);
-        !matches!(self.state, RadioCadenceState::Idle)
+        !matches!(self.phase, RadioCadencePhase::Idle)
     }
 
     /// Evaluates the desired poll period at `now_ms`, automatically relaxing
     /// from [`RadioCadenceState::Grace`] to [`RadioCadenceState::Idle`] once
     /// `now_ms >= until_ms`.
     pub fn poll_interval_ms(&mut self, now_ms: u64) -> u32 {
-        if let RadioCadenceState::Grace { until_ms } = self.state {
-            if now_ms >= until_ms {
-                self.state = RadioCadenceState::Idle;
-            }
+        if matches!(self.phase, RadioCadencePhase::Grace) && now_ms >= self.grace_until_ms {
+            self.phase = RadioCadencePhase::Idle;
         }
-        match self.state {
-            RadioCadenceState::Idle => self.config.idle_poll_ms,
-            RadioCadenceState::Active | RadioCadenceState::Grace { .. } => {
-                self.config.active_poll_ms
-            }
+        match self.phase {
+            RadioCadencePhase::Idle => self.config.idle_poll_ms,
+            RadioCadencePhase::Active | RadioCadencePhase::Grace => self.config.active_poll_ms,
         }
     }
 
     /// Records inbound command/transfer activity; enters fast poll immediately.
     pub fn on_activity(&mut self, now_ms: u64, upload_active: bool) -> u32 {
-        self.state = if upload_active {
-            RadioCadenceState::Active
+        if upload_active {
+            self.phase = RadioCadencePhase::Active;
         } else {
-            RadioCadenceState::Grace {
-                until_ms: now_ms.saturating_add(u64::from(self.config.grace_ms)),
-            }
-        };
+            self.grace_until_ms = now_ms.saturating_add(u64::from(self.config.grace_ms));
+            self.phase = RadioCadencePhase::Grace;
+        }
         self.config.active_poll_ms
     }
 
     /// Enters the post-transfer grace window (e.g., after transfer completion).
     pub fn on_transfer_done(&mut self, now_ms: u64) -> u32 {
         if self.config.grace_ms == 0 {
-            self.state = RadioCadenceState::Idle;
+            self.phase = RadioCadencePhase::Idle;
             self.config.idle_poll_ms
         } else {
-            self.state = RadioCadenceState::Grace {
-                until_ms: now_ms.saturating_add(u64::from(self.config.grace_ms)),
-            };
+            self.grace_until_ms = now_ms.saturating_add(u64::from(self.config.grace_ms));
+            self.phase = RadioCadencePhase::Grace;
             self.config.active_poll_ms
         }
     }
@@ -110,13 +120,13 @@ impl RadioCadence {
     /// Immediately relaxes to slow idle poll before a blocking maintenance or
     /// display-refresh phase where the radio does not need to stay active.
     pub fn on_refresh_start(&mut self) -> u32 {
-        self.state = RadioCadenceState::Idle;
+        self.phase = RadioCadencePhase::Idle;
         self.config.idle_poll_ms
     }
 
     /// Immediately relaxes to slow idle poll (e.g., after clean link teardown).
     pub fn on_disconnect(&mut self) -> u32 {
-        self.state = RadioCadenceState::Idle;
+        self.phase = RadioCadencePhase::Idle;
         self.config.idle_poll_ms
     }
 }

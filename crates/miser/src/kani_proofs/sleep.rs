@@ -225,8 +225,8 @@ fn proof_sleep_pin_plan_clamping_and_retained_mask() {
     let wake_enabled: bool = kani::any();
     let rail_pin: u8 = kani::any();
     let extra_pin: u8 = kani::any();
-    let hold_count: usize = kani::any();
-    let wake_count: usize = kani::any();
+    let hold_count: u8 = kani::any();
+    let wake_count: u8 = kani::any();
     let has_analog: bool = kani::any();
     let latch_sel: u8 = kani::any();
 
@@ -292,7 +292,10 @@ fn proof_sleep_pin_plan_clamping_and_retained_mask() {
     let mask = plan.retained_pin_mask(&[extra_pin]);
     assert!(mask == expected_mask);
 
-    kani::cover!(hold_count > MAX_SLEEP_HOLD_PINS, "hold_count clamped");
+    kani::cover!(
+        usize::from(hold_count) > MAX_SLEEP_HOLD_PINS,
+        "hold_count clamped"
+    );
     kani::cover!(
         wake_count > 0 && !wake_enabled && !has_analog && !has_latch,
         "disabled wake_input rejected for deep sleep"

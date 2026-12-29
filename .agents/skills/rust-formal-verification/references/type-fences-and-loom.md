@@ -12,9 +12,26 @@ Encode one-shot permissions, reservations, staged replies, and post-commit oblig
 2. **Move-only `#[must_use]` obligations:**
    - Mark one-shot permits and obligations (`PublishToken`, `OwnerLease`, `SleepGuard`, `RebootObligation`, `PreparationTicket`, `ClaimToken`, `EffectBatch`) with `#[must_use = "dropping ... without handling ..."]`.
    - Omit `Clone` and `Copy`, keep fields/constructors private to the authoritative module, and consume `self` by value on the terminal transition (`consume(self)`, `publish_if_current(self, ...)`).
-3. **RAII leases for cross-task / cross-transport resources:**
-   - Gate shared hardware or slots behind RAII drop guards (`OwnerLease`, `SleepGuard`, `ActivePeripheral`) rather than manual `acquire()` / `release()` pairs so early `?` returns, NACKs, and cancelled `select!` futures cannot strand ownership.
-4. **Close the `serde::Deserialize` invariant backdoor (`#[serde(from = "Raw...")]` / `try_from`):**
+3. **Close Rust's Affine-Drop Hole (`LeaseSlot<L>` + Zero-Release-Cost Linear Drop-Bombs):**
+   - Rust is *affine*, not *linear*: `#[must_use]` warns on an unused return value, but `*self.lease = None`, `mem::take`, or silently dropping a parent struct holding a live `ArmedTimerGuard` / hardware lease compiles cleanly with zero warning!
+   - Close that hole with **zero MCU release binary cost**:
+     1. Wrap active lease fields in a private `LeaseSlot<L>` that bans bare `= None` assignment and requires explicit `take_for_reap()` / `replace_after_reap(...)`.
+     2. Add a debug/test/Kani-only linear drop-bomb disarmed exclusively inside the owning FSM's explicit `consume` / `reap` / `disarm_on_rollback` method:
+        ```rust
+        #[cfg(any(test, debug_assertions, kani))]
+        impl<Id> Drop for ArmedTimerGuard<Id> {
+            fn drop(&mut self) {
+                assert!(
+                    self.disarmed,
+                    "ArmedTimerGuard dropped without consume() or disarm_on_rollback()"
+                );
+            }
+        }
+        ```
+     3. Pair every drop-bomb with a `#[should_panic]` unit test proving silent drop trips immediately, and run Kani so CBMC proves no reachable production path triggers the drop-bomb!
+4. **RAII leases for cross-task / cross-transport resources:**
+   - Gate shared hardware or slots behind RAII drop guards (`OwnerLease`, `SleepGuard`, `ActivePeripheral`, `DividerGuard`) rather than manual `acquire()` / `release()` pairs so early `?` returns, NACKs, and cancelled `select!` futures cannot strand ownership or leak switched power rails.
+5. **Close the `serde::Deserialize` invariant backdoor (`#[serde(from = "Raw...")]` / `try_from`):**
    - Whenever a struct maintains a representation invariant enforced by its constructor (e.g., sorted/deduplicated slices required for `binary_search`, non-zero tokens, or cleared permissions on untrusted roles), keep its fields private **and** route `Deserialize` through a private raw shadow struct (`#[serde(from = "RawFoo")]` or `#[serde(try_from = "RawFoo")]`). Plain `#[derive(Deserialize)]` on a normalized struct lets JSON/wire inputs bypass `Foo::new()` and silently corrupt `binary_search` or permission invariants.
 
 ---

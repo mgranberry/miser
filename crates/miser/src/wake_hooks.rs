@@ -140,7 +140,7 @@ impl HookStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HookList<const N: usize> {
     ids: [u8; N],
-    len: usize,
+    len: u16,
 }
 
 impl<const N: usize> Default for HookList<N> {
@@ -151,6 +151,9 @@ impl<const N: usize> Default for HookList<N> {
 
 impl<const N: usize> HookList<N> {
     pub const fn new() -> Self {
+        const {
+            assert!(N <= u16::MAX as usize, "HookList capacity exceeds u16::MAX");
+        }
         Self {
             ids: [0; N],
             len: 0,
@@ -158,7 +161,7 @@ impl<const N: usize> HookList<N> {
     }
 
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -166,16 +169,17 @@ impl<const N: usize> HookList<N> {
     }
 
     pub fn push(&mut self, id: u8) -> bool {
-        if self.len >= N {
+        let len = self.len as usize;
+        if len >= N {
             return false;
         }
-        self.ids[self.len] = id;
+        self.ids[len] = id;
         self.len += 1;
         true
     }
 
     pub fn get(&self, idx: usize) -> Option<u8> {
-        if idx < self.len {
+        if idx < self.len as usize {
             Some(self.ids[idx])
         } else {
             None
@@ -183,12 +187,13 @@ impl<const N: usize> HookList<N> {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.ids[..self.len]
+        &self.ids[..self.len as usize]
     }
 
     pub fn contains(&self, id: u8) -> bool {
+        let len = self.len as usize;
         let mut i = 0;
-        while i < self.len {
+        while i < len {
             if self.ids[i] == id {
                 return true;
             }
@@ -212,9 +217,10 @@ pub struct WakePlan<const N: usize> {
 struct Slot {
     spec: HookSpec,
     stats: HookStats,
-    last_run_ms: Option<u64>,
+    last_run_ms: u64,
     age: u8,
     queued: bool,
+    has_run: bool,
 }
 
 impl Slot {
@@ -239,9 +245,10 @@ impl Slot {
             return false;
         }
         let threshold = self.spec.interval_ms.saturating_sub(early_window_ms) as u64;
-        match self.last_run_ms {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= threshold,
+        if !self.has_run {
+            true
+        } else {
+            now_ms.saturating_sub(self.last_run_ms) >= threshold
         }
     }
 }
@@ -282,23 +289,29 @@ const fn has_headroom(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakeScheduler<const N: usize> {
     slots: [Option<Slot>; N],
-    len: usize,
     per_wake_budget_us: u32,
     radio_headroom_margin_us: u32,
+    len: u16,
 }
 
 impl<const N: usize> WakeScheduler<N> {
     pub const fn new(per_wake_budget_us: u32, radio_headroom_margin_us: u32) -> Self {
+        const {
+            assert!(
+                N <= u16::MAX as usize,
+                "WakeScheduler capacity exceeds u16::MAX"
+            );
+        }
         Self {
             slots: [None; N],
-            len: 0,
             per_wake_budget_us,
             radio_headroom_margin_us,
+            len: 0,
         }
     }
 
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -306,8 +319,9 @@ impl<const N: usize> WakeScheduler<N> {
     }
 
     fn find_index(&self, id: u8) -> Option<usize> {
+        let len = self.len as usize;
         let mut i = 0;
-        while i < self.len {
+        while i < len {
             if let Some(ref s) = self.slots[i] {
                 if s.spec.id == id {
                     return Some(i);
@@ -319,10 +333,11 @@ impl<const N: usize> WakeScheduler<N> {
     }
 
     pub fn register(&mut self, spec: HookSpec) -> bool {
-        if self.len >= N || self.find_index(spec.id).is_some() {
+        let len = self.len as usize;
+        if len >= N || self.find_index(spec.id).is_some() {
             return false;
         }
-        let mut insert_at = self.len;
+        let mut insert_at = len;
         while insert_at > 0 {
             let prev_prio = match self.slots[insert_at - 1] {
                 Some(ref s) => s.effective_priority(),
@@ -337,9 +352,10 @@ impl<const N: usize> WakeScheduler<N> {
         self.slots[insert_at] = Some(Slot {
             spec,
             stats: HookStats::EMPTY,
-            last_run_ms: None,
+            last_run_ms: 0,
             age: 0,
             queued: false,
+            has_run: false,
         });
         self.len += 1;
         true
@@ -349,13 +365,14 @@ impl<const N: usize> WakeScheduler<N> {
         let Some(idx) = self.find_index(id) else {
             return false;
         };
+        let len = self.len as usize;
         let mut i = idx;
-        while i + 1 < self.len {
+        while i + 1 < len {
             self.slots[i] = self.slots[i + 1];
             i += 1;
         }
         self.len -= 1;
-        self.slots[self.len] = None;
+        self.slots[self.len as usize] = None;
         true
     }
 
@@ -423,9 +440,11 @@ impl<const N: usize> WakeScheduler<N> {
         if slot.spec.interval_ms == 0 {
             return None;
         }
-        Some(match slot.last_run_ms {
-            None => now_ms,
-            Some(prev) => prev.saturating_add(slot.spec.interval_ms as u64),
+        Some(if !slot.has_run {
+            now_ms
+        } else {
+            slot.last_run_ms
+                .saturating_add(slot.spec.interval_ms as u64)
         })
     }
 
@@ -447,8 +466,9 @@ impl<const N: usize> WakeScheduler<N> {
 
     pub fn next_due_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
+        let len = self.len as usize;
         let mut i = 0;
-        while i < self.len {
+        while i < len {
             let Some(ref slot) = self.slots[i] else {
                 i += 1;
                 continue;
@@ -466,8 +486,9 @@ impl<const N: usize> WakeScheduler<N> {
     /// from masking a runnable periodic hook (such as RC calibration).
     pub fn next_runnable_due_ms(&self, now_ms: u64, deadline_ms: Option<u64>) -> Option<u64> {
         let mut earliest: Option<u64> = None;
+        let len = self.len as usize;
         let mut i = 0;
-        while i < self.len {
+        while i < len {
             let Some(ref slot) = self.slots[i] else {
                 i += 1;
                 continue;
@@ -607,8 +628,9 @@ impl<const N: usize> WakeScheduler<N> {
         let safe_headroom_us =
             radio_headroom_us.map(|h| h.saturating_sub(self.radio_headroom_margin_us));
 
+        let len = self.len as usize;
         let mut idx = 0;
-        while idx < self.len {
+        while idx < len {
             let Some(slot) = self.slots[idx] else {
                 idx += 1;
                 continue;
@@ -628,6 +650,26 @@ impl<const N: usize> WakeScheduler<N> {
         }
 
         plan
+    }
+
+    /// Record a mid-wake live headroom skip (e.g. when BLE guard headroom shrank during an
+    /// earlier hook) without counting a bogus execution run: increments `skipped_headroom`
+    /// and ages priority (`<= MAX_AGED_PRIORITY`) if the hook is strictly due at `now_ms`.
+    pub fn record_headroom_skip(&mut self, id: u8, now_ms: u64) -> bool {
+        let Some(idx) = self.find_index(id) else {
+            return false;
+        };
+        let Some(mut slot) = self.slots[idx] else {
+            return false;
+        };
+        if !slot.is_due_raw(now_ms, 0, 0) {
+            return false;
+        }
+        slot.stats.skipped_headroom = slot.stats.skipped_headroom.saturating_add(1);
+        slot.age = slot.age.saturating_add(1);
+        self.slots[idx] = Some(slot);
+        self.bubble_up(idx);
+        true
     }
 
     pub fn record_completion(&mut self, id: u8, now_ms: u64, elapsed_us: u32) -> HookOutcome {
@@ -655,7 +697,8 @@ impl<const N: usize> WakeScheduler<N> {
 
         let mut reset_age = false;
         if completed {
-            slot.last_run_ms = Some(now_ms);
+            slot.last_run_ms = now_ms;
+            slot.has_run = true;
             slot.queued = false;
             if slot.age > 0 {
                 slot.age = 0;
@@ -712,7 +755,8 @@ impl<const N: usize> WakeScheduler<N> {
     }
 
     fn bubble_down(&mut self, mut idx: usize) {
-        while idx + 1 < self.len {
+        let len = self.len as usize;
+        while idx + 1 < len {
             let cur = match self.slots[idx] {
                 Some(ref s) => s.effective_priority(),
                 None => 0,
@@ -732,6 +776,21 @@ impl<const N: usize> WakeScheduler<N> {
     pub fn stats(&self, id: u8) -> Option<HookStats> {
         let idx = self.find_index(id)?;
         self.slots[idx].map(|s| s.stats)
+    }
+
+    pub fn effective_priority(&self, id: u8) -> Option<u8> {
+        let idx = self.find_index(id)?;
+        self.slots[idx].map(|s| s.effective_priority())
+    }
+
+    pub fn is_due(&self, id: u8, now_ms: u64) -> bool {
+        let Some(idx) = self.find_index(id) else {
+            return false;
+        };
+        match self.slots[idx] {
+            Some(ref s) => !s.stats.suspended && s.is_due_raw(now_ms, 0, 0),
+            None => false,
+        }
     }
 
     pub fn reset(&mut self) {

@@ -19,3 +19,6 @@ embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+float_arithmetic = "deny"

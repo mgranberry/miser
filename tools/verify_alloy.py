@@ -310,7 +310,7 @@ def check_rust_alloy_sync(als_src: str) -> list[str]:
         errs.append("ESP sleep and latch shutdown must consume their respective preparations")
     if "prepared: PreparedShutdown<'_>" not in nrf_gpio_rs or "pub fn enter_system_off(" in nrf_gpio_rs:
         errs.append("System OFF must require consent to loss")
-    if runner_rs.count("access: &WakeAccess<'_>") != 3:
+    if runner_rs.count("access: &WakeAccess<'_>") != 9:
         errs.append("Every hook execution path needs recovered WakeAccess")
     if "prepared: PreparedSleep<'_>" not in hal_rs or "fn audit_idle(&self) -> IdleAuditReport" not in hal_rs:
         errs.append("crates/hypnos/src/hal.rs missing DeepSleepExecutor permit/audit_idle contract")

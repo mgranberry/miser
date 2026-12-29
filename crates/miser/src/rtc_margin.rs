@@ -3,6 +3,7 @@
 const EPOCH: u16 = 8192;
 const WIDTH: u32 = 2000;
 const LAST: usize = 31;
+const MAX_IN_RANGE_PPM: u32 = (LAST as u32 - 1) * WIDTH;
 pub const RC_CALIBRATED_FLOOR_PPM: u32 = 5_000;
 pub const RC_STOCK_FALLBACK_PPM: u32 = 70_000;
 const QUIET: u8 = 32;
@@ -79,7 +80,7 @@ impl Epoch {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FastEnvelope {
     recent: [u16; 8],
-    next: usize,
+    next: u8,
     ppm: u32,
 }
 
@@ -93,12 +94,12 @@ impl FastEnvelope {
     }
 
     fn push(&mut self, magnitude: u16) {
-        self.recent[self.next] = magnitude;
-        self.next = (self.next + 1) % self.recent.len();
+        self.recent[usize::from(self.next)] = magnitude;
+        self.next = (self.next + 1) & 7;
         let mut peak = 0u32;
         let mut i = 0;
         while i < self.recent.len() {
-            let v = self.recent[i] as u32;
+            let v = u32::from(self.recent[i]);
             if v > peak {
                 peak = v;
             }
@@ -107,6 +108,37 @@ impl FastEnvelope {
         let target = (2 * peak + WIDTH).clamp(RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM);
         self.ppm = target.max(self.ppm.saturating_sub(5_000));
     }
+}
+
+/// Compute `ceil(|new - old| * 1_000_000 / old)` when it fits in `0..=MAX_IN_RANGE_PPM`
+/// (`60_000`), or `None` when the drift falls in the overflow bin (`bin == LAST`).
+///
+/// Uses a bounded 16-step binary restoring division so 32-bit targets never emit
+/// `__aeabi_uldivmod` / `__udivdi3`.
+fn drift_ppm_ceil(old: u32, new: u32) -> Option<u16> {
+    debug_assert!(old > 0);
+    let diff = old.abs_diff(new);
+    if diff == 0 {
+        return Some(0);
+    }
+    let target = u64::from(diff) * 1_000_000;
+    let denom = u64::from(old);
+    if target > denom * u64::from(MAX_IN_RANGE_PPM) {
+        return None;
+    }
+    // `0 < target <= 60_000 * denom`, so `floor((target - 1) / denom) < 60_000 < 2^16`.
+    let mut rem = target - 1;
+    let mut q: u16 = 0;
+    let mut bit: u32 = 16;
+    while bit > 0 {
+        bit -= 1;
+        let shifted = denom << bit;
+        if rem >= shifted {
+            rem -= shifted;
+            q |= 1u16 << bit;
+        }
+    }
+    Some(q + 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,27 +197,27 @@ impl RtcMarginEstimator {
             self.reset();
             return self.estimate();
         }
-        let magnitude = (u64::from(old.abs_diff(new)) * 1_000_000).div_ceil(u64::from(old));
-        let bin = magnitude.div_ceil(u64::from(WIDTH)).min(LAST as u64) as usize;
+        let Some(magnitude) = drift_ppm_ceil(old, new) else {
+            self.reset();
+            self.current.bin_inc(LAST);
+            return self.estimate();
+        };
+        let mag_u32 = u32::from(magnitude);
+        let bin = mag_u32.div_ceil(WIDTH) as usize;
         if self.current.count == EPOCH {
             self.previous = self.current;
             self.current = Epoch::empty();
         }
-        if bin == LAST {
-            self.reset();
-            self.current.bin_inc(LAST);
-            return self.estimate();
-        }
-        self.fast.push(magnitude as u16);
+        self.fast.push(magnitude);
         let epoch = &mut self.current;
         epoch.bin_inc(bin);
         epoch.count += 1;
         epoch.sum += if new < old {
-            -(magnitude as i32)
+            -(mag_u32 as i32)
         } else {
-            magnitude as i32
+            mag_u32 as i32
         };
-        epoch.squares += magnitude * magnitude;
+        epoch.squares += u64::from(mag_u32 * mag_u32);
 
         let n = epoch.count + self.previous.count;
         let [first, second] = self.policy.thresholds();
@@ -256,7 +288,7 @@ impl RtcMarginEstimator {
     pub fn retention_payload_word(&self, idx: usize) -> u32 {
         match idx {
             0 => {
-                let fast_next = (self.fast.next & 0x07) as u8;
+                let fast_next = self.fast.next & 0x07;
                 u32::from(encode_policy_bits(self.policy))
                     | (u32::from(self.quiet) << 8)
                     | (u32::from(fast_next) << 16)
@@ -280,7 +312,7 @@ impl RtcMarginEstimator {
         let meta = read_word(0);
         let policy_bits = (meta & 0xFF) as u8;
         let quiet = ((meta >> 8) & 0xFF) as u8;
-        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        let fast_next = ((meta >> 16) & 0xFF) as u8;
         if (meta >> 24) != 0 || fast_next >= 8 {
             return None;
         }
@@ -402,10 +434,10 @@ fn read_epoch_streaming(read_word: &impl Fn(usize) -> u32, base: usize) -> Optio
     }
     let sum = read_word(base + 3) as i32;
     let squares = u64::from(read_word(base + 4)) | (u64::from(read_word(base + 5)) << 32);
-    let max_mag = (LAST as u64) * u64::from(WIDTH);
-    let max_sum = u64::from(count) * max_mag;
-    let max_squares = u64::from(count) * (max_mag * max_mag);
-    if u64::from(sum.unsigned_abs()) > max_sum || squares > max_squares {
+    let max_mag = (LAST as u32) * WIDTH;
+    let max_sum = u32::from(count) * max_mag;
+    let max_squares = u64::from(count) * u64::from(max_mag * max_mag);
+    if sum.unsigned_abs() > max_sum || squares > max_squares {
         return None;
     }
     Some(Epoch {
@@ -478,5 +510,50 @@ impl CalibratedGuardState {
 
     pub fn needs_refresh(&self, now_us: u64) -> bool {
         self.is_measurement_due(now_us)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drift_ppm_ceil, LAST, MAX_IN_RANGE_PPM, WIDTH};
+
+    fn reference_drift_ppm_ceil(old: u32, new: u32) -> Option<u16> {
+        let mag = (u64::from(old.abs_diff(new)) * 1_000_000).div_ceil(u64::from(old));
+        let bin = mag.div_ceil(u64::from(WIDTH)).min(LAST as u64) as usize;
+        if bin == LAST {
+            None
+        } else {
+            Some(mag as u16)
+        }
+    }
+
+    #[test]
+    fn drift_ppm_ceil_matches_u64_div_ceil_at_boundaries() {
+        let cases: &[(u32, u32)] = &[
+            (1, 1),
+            (1, 2),
+            (1 << 19, 1 << 19),
+            (1 << 19, (1 << 19) + 1),
+            (1 << 19, (1 << 19) - 1),
+            (1 << 19, (1 << 19) + 31_457),
+            (1 << 19, (1 << 19) + 31_458),
+            (1_000_000, 1_000_001),
+            (1_000_000, 1_060_000),
+            (1_000_000, 1_060_001),
+            (1_000_000, 940_000),
+            (1_000_000, 939_999),
+            (u32::MAX, u32::MAX),
+            (u32::MAX, 1),
+            (u32::MAX, u32::MAX - 257_698_037),
+            (u32::MAX, u32::MAX - 257_698_038),
+        ];
+        for &(old, new) in cases {
+            let got = drift_ppm_ceil(old, new);
+            let want = reference_drift_ppm_ceil(old, new);
+            assert_eq!(got, want, "mismatch for old={old}, new={new}");
+            if let Some(q) = got {
+                assert!(u32::from(q) <= MAX_IN_RANGE_PPM);
+            }
+        }
     }
 }

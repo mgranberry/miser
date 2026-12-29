@@ -336,7 +336,7 @@ pub fn compute_boot_streak_words(words: &[u32]) -> u16 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootLog {
     sector: usize,
-    next_slot: usize,
+    next_slot: u16,
     streak: u16,
 }
 
@@ -354,7 +354,7 @@ impl BootLog {
             });
         }
 
-        let mut used = 0usize;
+        let mut used: u16 = 0;
         let mut streak: u16 = 0;
         let mut buf = [0u8; 4];
         let mut i = 0usize;
@@ -365,7 +365,7 @@ impl BootLog {
                 None => break,
                 Some(next) => {
                     streak = next;
-                    used = i + 1;
+                    used = (i + 1) as u16;
                 }
             }
             i += 1;
@@ -379,7 +379,7 @@ impl BootLog {
     }
 
     pub const fn next_slot(&self) -> usize {
-        self.next_slot
+        self.next_slot as usize
     }
 
     pub const fn unhealthy_streak(&self) -> u16 {
@@ -394,7 +394,7 @@ impl BootLog {
     pub(crate) const fn with_state_for_proof(sector: usize, next_slot: usize, streak: u16) -> Self {
         Self {
             sector,
-            next_slot,
+            next_slot: next_slot as u16,
             streak,
         }
     }
@@ -403,7 +403,7 @@ impl BootLog {
         &mut self,
         flash: &mut F,
     ) -> Result<u16, StorageError> {
-        if self.next_slot >= BOOT_LOG_ENTRIES {
+        if (self.next_slot as usize) >= BOOT_LOG_ENTRIES {
             let carry = self.streak.min(BOOT_LOOP_DEFAULTS_THRESHOLD);
             flash.erase_sector(self.sector)?;
             flash.program_word(self.sector, 0, u32::from_le_bytes(BOOT_LOG_MAGIC))?;
@@ -412,10 +412,11 @@ impl BootLog {
                 flash.program_word(self.sector, 4 + k * 4, BOOT_ENTRY_STARTED)?;
                 k += 1;
             }
-            self.next_slot = carry as usize;
+            self.next_slot = carry;
             self.streak = carry;
         }
-        flash.program_word(self.sector, 4 + self.next_slot * 4, BOOT_ENTRY_STARTED)?;
+        let slot_idx = self.next_slot as usize;
+        flash.program_word(self.sector, 4 + slot_idx * 4, BOOT_ENTRY_STARTED)?;
         self.next_slot += 1;
         self.streak = self.streak.saturating_add(1);
         Ok(self.streak)
@@ -428,7 +429,7 @@ impl BootLog {
         if self.next_slot == 0 {
             return Ok(());
         }
-        let idx = self.next_slot - 1;
+        let idx = (self.next_slot - 1) as usize;
         flash.program_word(self.sector, 4 + idx * 4, BOOT_ENTRY_HEALTHY)?;
         self.streak = 0;
         Ok(())
@@ -829,8 +830,6 @@ impl<'a, F: NorFlashRegion> FlashWriteTx<'a, F> {
 
 #[derive(Debug)]
 pub struct PersistentConfigStore {
-    slot_a: usize,
-    slot_b: usize,
     boot_log: BootLog,
     failed_sectors: FailedSectors,
     committed_this_boot: bool,
@@ -847,8 +846,6 @@ impl PersistentConfigStore {
         }
         let boot_log = BootLog::open(flash, Self::SECTOR_BOOT_LOG)?;
         Ok(Self {
-            slot_a: Self::SECTOR_A,
-            slot_b: Self::SECTOR_B,
             boot_log,
             failed_sectors: FailedSectors::NONE,
             committed_this_boot: false,
@@ -882,7 +879,7 @@ impl PersistentConfigStore {
         &mut self,
         flash: &mut F,
     ) -> Result<(), StorageError> {
-        for bad_sector in [self.slot_a, self.slot_b] {
+        for bad_sector in [Self::SECTOR_A, Self::SECTOR_B] {
             if self.failed_sectors.contains(bad_sector) {
                 flash.erase_sector(bad_sector)?;
                 self.failed_sectors.clear(bad_sector);
@@ -926,8 +923,8 @@ impl PersistentConfigStore {
         flash: &F,
         out: &mut [u8],
     ) -> ConfigLoadChoice {
-        let a = self.probe_slot(flash, self.slot_a);
-        let b = self.probe_slot(flash, self.slot_b);
+        let a = self.probe_slot(flash, Self::SECTOR_A);
+        let b = self.probe_slot(flash, Self::SECTOR_B);
         let selection = select_active_slot(a, b, self.boot_log.unhealthy_streak());
         self.failed_sectors = selection.failed_sectors;
 
@@ -961,8 +958,8 @@ impl PersistentConfigStore {
         battery_mv: u16,
         payload: &[u8],
     ) -> Result<FlashWriteTx<'a, F>, StorageError> {
-        let a = self.probe_slot(flash, self.slot_a);
-        let b = self.probe_slot(flash, self.slot_b);
+        let a = self.probe_slot(flash, Self::SECTOR_A);
+        let b = self.probe_slot(flash, Self::SECTOR_B);
         let (target_raw, next_seq_raw) = plan_slot_commit(
             a,
             b,
@@ -1000,8 +997,8 @@ impl PersistentConfigStore {
         payload: &[u8],
         verify_buf: &mut [u8],
     ) -> Result<(usize, u32), StorageError> {
-        let a = self.probe_slot(flash, self.slot_a);
-        let b = self.probe_slot(flash, self.slot_b);
+        let a = self.probe_slot(flash, Self::SECTOR_A);
+        let b = self.probe_slot(flash, Self::SECTOR_B);
         let (target_sector, next_seq) = plan_slot_commit(
             a,
             b,

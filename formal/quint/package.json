@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pinned Quint toolchain for miser Layer-0 primitive verification (HYP-10)",
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

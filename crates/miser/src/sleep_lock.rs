@@ -9,6 +9,7 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::{Poll, Waker};
 
+use crate::lease::LeaseSlot;
 use crate::sleep_plan::SleepPinPlan;
 
 /// Sleep depth inhibited by a [`SleepGuard`].
@@ -41,6 +42,7 @@ struct Counts {
 #[derive(Debug, Default)]
 pub struct SleepLock {
     counts: Cell<Counts>,
+    next_session_id: Cell<u32>,
     deep_waker: RefCell<Option<Waker>>,
 }
 
@@ -51,8 +53,19 @@ impl SleepLock {
                 no_light: 0,
                 no_deep: 0,
             }),
+            next_session_id: Cell::new(0),
             deep_waker: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn allocate_session_id(&self) -> u32 {
+        let next = self
+            .next_session_id
+            .get()
+            .checked_add(1)
+            .expect("u32 SleepLock session_id space exhausted");
+        self.next_session_id.set(next);
+        next
     }
 
     #[cfg(any(all(test, not(loom)), kani))]
@@ -248,7 +261,11 @@ pub struct SleepLockToken<'a> {
     _not_send: PhantomData<*mut ()>,
 }
 
-impl SleepLockToken<'_> {
+impl<'a> SleepLockToken<'a> {
+    pub(crate) const fn lock(&self) -> &'a SleepLock {
+        self.lock
+    }
+
     pub const fn level(&self) -> SleepLevel {
         self.level
     }
@@ -267,6 +284,74 @@ impl Drop for SleepLockToken<'_> {
     }
 }
 
+/// Idempotent level-synced [`SleepLock`] holder (e.g. USB VBUS sense inhibiting `DeepSleep`
+/// while plugged in, or a latched peripheral rail hold).
+///
+/// Backed by [`LeaseSlot<SleepLockToken>`] so dropping while still active trips the linear
+/// drop-bomb in debug/test/Kani builds unless explicitly cleared via `sync(false)` or `release()`.
+///
+/// # Examples
+/// ```
+/// use miser::sleep_lock::{LatchedSleepLock, SleepLevel, SleepLock};
+///
+/// let lock = SleepLock::new();
+/// let mut usb_lock = LatchedSleepLock::new(&lock, SleepLevel::Deep);
+///
+/// usb_lock.sync(true).unwrap();  // VBUS high -> inhibits DeepSleep (LightSleep still allowed)
+/// usb_lock.sync(true).unwrap();  // idempotent on repeated polls
+/// assert!(lock.can_light_sleep() && !lock.can_deep_sleep());
+///
+/// usb_lock.sync(false).unwrap(); // VBUS unplugged -> DeepSleep permitted again
+/// assert!(lock.can_deep_sleep());
+/// ```
+#[derive(Debug)]
+pub struct LatchedSleepLock<'a> {
+    lock: &'a SleepLock,
+    level: SleepLevel,
+    slot: LeaseSlot<SleepLockToken<'a>>,
+}
+
+impl<'a> LatchedSleepLock<'a> {
+    pub const fn new(lock: &'a SleepLock, level: SleepLevel) -> Self {
+        Self {
+            lock,
+            level,
+            slot: LeaseSlot::empty(),
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.slot.is_occupied()
+    }
+
+    /// Synchronize the sleep lock with a sampled boolean signal (`true` = hold, `false` = release).
+    pub fn sync(&mut self, active: bool) -> Result<(), SleepLockCapacityError> {
+        match (active, self.slot.is_occupied()) {
+            (true, false) => {
+                let tok = match self.level {
+                    SleepLevel::Light => self.lock.acquire_linear_no_light_sleep()?,
+                    SleepLevel::Deep => self.lock.acquire_linear_no_deep_sleep()?,
+                };
+                let _ = self.slot.install_empty(tok);
+            }
+            (false, true) => {
+                if let Some(tok) = self.slot.take_for_reap() {
+                    tok.release();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Unconditionally release any held lock token on teardown.
+    pub fn release(&mut self) {
+        if let Some(tok) = self.slot.take_for_reap() {
+            tok.release();
+        }
+    }
+}
+
 /// Pure, zero-allocation duty-cycle and longest-hold tracker for high-energy
 /// windows (e.g. `SleepLock` holds, radio continuous-RX windows, or TCP
 /// session durations).
@@ -275,35 +360,39 @@ impl Drop for SleepLockToken<'_> {
 /// simulators share identical saturating accounting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActiveWindowTracker {
-    active_since_ms: Option<u64>,
+    active_since_ms: u64,
     completed_total_ms: u64,
     completed_max_ms: u64,
     completed_windows: u32,
+    active: bool,
 }
 
 impl ActiveWindowTracker {
     pub const fn new() -> Self {
         Self {
-            active_since_ms: None,
+            active_since_ms: 0,
             completed_total_ms: 0,
             completed_max_ms: 0,
             completed_windows: 0,
+            active: false,
         }
     }
 
     /// Marks the start of an active window at `now_ms`. Idempotent if a window
     /// is already open (preserves the original start timestamp).
     pub fn on_enter(&mut self, now_ms: u64) {
-        if self.active_since_ms.is_none() {
-            self.active_since_ms = Some(now_ms);
+        if !self.active {
+            self.active_since_ms = now_ms;
+            self.active = true;
         }
     }
 
     /// Closes the current active window at `now_ms`, folding its duration into
     /// `total_active_ms` and `max_window_ms`. No-op if already idle.
     pub fn on_exit(&mut self, now_ms: u64) {
-        if let Some(start) = self.active_since_ms.take() {
-            let dur = now_ms.saturating_sub(start);
+        if self.active {
+            self.active = false;
+            let dur = now_ms.saturating_sub(self.active_since_ms);
             self.completed_total_ms = self.completed_total_ms.saturating_add(dur);
             if dur > self.completed_max_ms {
                 self.completed_max_ms = dur;
@@ -313,14 +402,15 @@ impl ActiveWindowTracker {
     }
 
     pub const fn is_active(&self) -> bool {
-        self.active_since_ms.is_some()
+        self.active
     }
 
     /// Elapsed milliseconds of the currently open window (`0` when idle).
     pub const fn current_window_ms(&self, now_ms: u64) -> u64 {
-        match self.active_since_ms {
-            Some(start) => now_ms.saturating_sub(start),
-            None => 0,
+        if self.active {
+            now_ms.saturating_sub(self.active_since_ms)
+        } else {
+            0
         }
     }
 

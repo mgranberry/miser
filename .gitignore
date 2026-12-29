@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .idea/
 .DS_Store
+formal/quint/node_modules/
+formal/quint/_apalache-out/
+_apalache-out/

@@ -10,6 +10,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 MERMAID_BLOCK_RE = re.compile(r"```mermaid\s+([\s\S]*?)```")
+FP_TOKEN_RE = re.compile(
+    r"\bf(?:32|64)\b|"
+    # Exclude chained tuple fields (pair.0.1), allow range endpoints (0..1.5).
+    r"(?:(?<!\.)|(?<=\.\.))\b[0-9][0-9_]*(?:"
+    r"\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?(?:f32|f64)?\b|"
+    r"[eE][+-]?[0-9_]+(?:f32|f64)?\b|f(?:32|64)\b|"
+    r"\.(?![.\w]))"
+)
 
 REQUIRED_HEADINGS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Ownership registry heading", re.compile(r"^##+\s+.*Ownership", re.I | re.M)),
@@ -61,14 +69,139 @@ def check_arch_doc(arch_path: Path, crate_dir: Path | None) -> list[str]:
     return errs
 
 
+REQUIRED_AGENTS_SYMBOLS: tuple[str, ...] = (
+    "DeadlineSlot",
+    "ArmedTimerGuard",
+    "WindowLease",
+    "LeaseSlot",
+    "BoundedTable",
+    "BoundedSet",
+    "SleepHold",
+    "VolatileState",
+    "ScavengeSession",
+    "LatchedSleepLock",
+)
+RETIRED_SYMBOLS: tuple[str, ...] = ("ObligationTimer",)
+
+
+def check_agents_sync(agents_path: Path, text: str) -> list[str]:
+    errs: list[str] = []
+    label = agents_path.relative_to(ROOT).as_posix()
+    for sym in REQUIRED_AGENTS_SYMBOLS:
+        if sym not in text:
+            errs.append(f"{label}: missing required primitive symbol `{sym}`")
+    return errs
+
+
+def check_retired_symbols(md_path: Path, text: str) -> list[str]:
+    errs: list[str] = []
+    label = md_path.relative_to(ROOT).as_posix()
+    for sym in RETIRED_SYMBOLS:
+        if sym in text and f"superseded `{sym}`" not in text:
+            errs.append(f"{label}: stale reference to retired symbol `{sym}`")
+    return errs
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    """Replace Rust comments and string/char literals with spaces while preserving line numbers."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.extend((" ", " "))
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.extend((" ", " "))
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.extend((" ", " "))
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch in ("r", "b") and (
+            (ch == "r" and nxt in ('"', "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"))
+        ):
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_pat = '"' + ("#" * hashes)
+                end_idx = src.find(end_pat, j + 1)
+                stop = n if end_idx == -1 else end_idx + len(end_pat)
+                for k in range(i, stop):
+                    out.append("\n" if src[k] == "\n" else " ")
+                i = stop
+                continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    out.extend((" ", "\n" if src[i + 1] == "\n" else " "))
+                    i += 2
+                elif src[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_no_fp(crate_dir: Path) -> list[str]:
+    errs: list[str] = []
+    cargo_toml = crate_dir / "Cargo.toml"
+    cargo_txt = cargo_toml.read_text(encoding="utf-8")
+    if 'float_arithmetic = "deny"' not in cargo_txt:
+        errs.append(
+            f"{cargo_toml.relative_to(ROOT).as_posix()}: missing `float_arithmetic = \"deny\"` in [lints.clippy]"
+        )
+    for rs in sorted((crate_dir / "src").rglob("*.rs")):
+        cleaned = strip_rust_comments_and_strings(rs.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            m = FP_TOKEN_RE.search(line)
+            if m:
+                rel = rs.relative_to(ROOT).as_posix()
+                errs.append(
+                    f"{rel}:{lineno}: forbidden floating-point token `{m.group(0)}` (repo is fixed-point / no-FP)"
+                )
+    return errs
+
+
 def main() -> int:
     errs: list[str] = []
     for name in ("AGENTS.md", "ARCHITECTURE.md", "README.md"):
         p = ROOT / name
         if not p.is_file():
             errs.append(f"missing `{name}`")
-        elif name != "ARCHITECTURE.md":
-            errs.extend(check_links(p, p.read_text(encoding="utf-8")))
+        else:
+            txt = p.read_text(encoding="utf-8")
+            if name != "ARCHITECTURE.md":
+                errs.extend(check_links(p, txt))
+            errs.extend(check_retired_symbols(p, txt))
+            if name == "AGENTS.md":
+                errs.extend(check_agents_sync(p, txt))
     errs.extend(check_arch_doc(ROOT / "ARCHITECTURE.md", None))
 
     root_arch = (ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8") if (ROOT / "ARCHITECTURE.md").is_file() else ""
@@ -83,8 +216,16 @@ def main() -> int:
         if not agents.is_file():
             errs.append(f"missing `{agents.relative_to(ROOT).as_posix()}`")
         else:
-            errs.extend(check_links(agents, agents.read_text(encoding="utf-8")))
-        errs.extend(check_arch_doc(crate_dir / "ARCHITECTURE.md", crate_dir))
+            txt = agents.read_text(encoding="utf-8")
+            errs.extend(check_links(agents, txt))
+            errs.extend(check_retired_symbols(agents, txt))
+            if crate_dir.name == "miser":
+                errs.extend(check_agents_sync(agents, txt))
+        arch = crate_dir / "ARCHITECTURE.md"
+        errs.extend(check_arch_doc(arch, crate_dir))
+        if arch.is_file():
+            errs.extend(check_retired_symbols(arch, arch.read_text(encoding="utf-8")))
+        errs.extend(check_no_fp(crate_dir))
 
     if errs:
         for e in errs:

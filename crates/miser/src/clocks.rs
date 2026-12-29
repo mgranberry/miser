@@ -577,24 +577,36 @@ pub enum BleIdleAction {
 /// Pure, zero-allocation BLE companion idle-disconnect evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BleCompanionController {
-    policy: BleIdlePolicy,
-    connected: bool,
     last_activity_ms: u64,
+    idle_timeout_ms: u32,
+    disconnect_after_idle: bool,
+    connected: bool,
 }
 
 impl BleCompanionController {
     /// Create a disconnected controller enforcing `policy`.
     pub const fn new(policy: BleIdlePolicy) -> Self {
+        let (disconnect_after_idle, idle_timeout_ms) = match policy {
+            BleIdlePolicy::StayConnected => (false, 0),
+            BleIdlePolicy::DisconnectAfterIdle { idle_timeout_ms } => (true, idle_timeout_ms),
+        };
         Self {
-            policy,
-            connected: false,
             last_activity_ms: 0,
+            idle_timeout_ms,
+            disconnect_after_idle,
+            connected: false,
         }
     }
 
     #[inline]
     pub const fn policy(&self) -> BleIdlePolicy {
-        self.policy
+        if self.disconnect_after_idle {
+            BleIdlePolicy::DisconnectAfterIdle {
+                idle_timeout_ms: self.idle_timeout_ms,
+            }
+        } else {
+            BleIdlePolicy::StayConnected
+        }
     }
 
     #[inline]
@@ -622,37 +634,27 @@ impl BleCompanionController {
 
     /// Evaluate whether the BLE link should be disconnected at `now_ms`.
     pub const fn evaluate(&self, now_ms: u64) -> BleIdleAction {
-        if !self.connected {
+        if !self.connected || !self.disconnect_after_idle || self.idle_timeout_ms == 0 {
             return BleIdleAction::None;
         }
-        match self.policy {
-            BleIdlePolicy::StayConnected => BleIdleAction::None,
-            BleIdlePolicy::DisconnectAfterIdle { idle_timeout_ms } => {
-                if idle_timeout_ms > 0
-                    && now_ms.saturating_sub(self.last_activity_ms) >= idle_timeout_ms as u64
-                {
-                    BleIdleAction::Disconnect
-                } else {
-                    BleIdleAction::None
-                }
-            }
+        if now_ms.saturating_sub(self.last_activity_ms) >= self.idle_timeout_ms as u64 {
+            BleIdleAction::Disconnect
+        } else {
+            BleIdleAction::None
         }
     }
 
     /// Remaining milliseconds until idle disconnect, or `None` when disconnected or `StayConnected`.
-    pub const fn time_until_disconnect_ms(&self, now_ms: u64) -> Option<u64> {
-        if !self.connected {
+    pub const fn time_until_disconnect_ms(&self, now_ms: u64) -> Option<u32> {
+        if !self.connected || !self.disconnect_after_idle || self.idle_timeout_ms == 0 {
             return None;
         }
-        match self.policy {
-            BleIdlePolicy::StayConnected => None,
-            BleIdlePolicy::DisconnectAfterIdle { idle_timeout_ms } => {
-                if idle_timeout_ms == 0 {
-                    return None;
-                }
-                let elapsed = now_ms.saturating_sub(self.last_activity_ms);
-                Some((idle_timeout_ms as u64).saturating_sub(elapsed))
-            }
+        let elapsed = now_ms.saturating_sub(self.last_activity_ms);
+        let timeout = self.idle_timeout_ms as u64;
+        if elapsed >= timeout {
+            Some(0)
+        } else {
+            Some((timeout - elapsed) as u32)
         }
     }
 }

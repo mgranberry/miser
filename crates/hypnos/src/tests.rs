@@ -23,7 +23,9 @@ use miser::wake_hooks::{HookSpec, WakePhase};
 
 use crate::claim::SharedClaimWindow;
 use crate::flash::{AsyncNorFlashAdapter, AsyncPersistentConfigStore, SyncNorFlashAdapter};
-use crate::runner::HypnosRunner;
+use crate::runner::{
+    run_divider_adc_guarded, scavenge_while_awake, wait_for_deep_sleep_window, HypnosRunner,
+};
 use miser::handoff::{Boot, Ready};
 use miser::rtc_margin::{Confidence, Coverage, RtcMarginEstimator, RtcPolicy};
 
@@ -246,7 +248,7 @@ fn hypnos_runner_executes_overlap_and_post_wake_and_releases_sleep_lock() {
     drop(fut);
     assert!(lock.can_light_sleep() && lock.can_deep_sleep());
 
-    assert!(block_on(HypnosRunner::<4>::wait_for_deep_sleep_window(
+    assert!(block_on(wait_for_deep_sleep_window(
         lock,
         Duration::from_millis(5),
     )));
@@ -928,4 +930,291 @@ fn async_flash_write_tx_pending_then_completed_disarms_cleanly() {
     assert_eq!(sec, miser::storage::SectorIdx::SECTOR_A);
     assert_eq!(gen, miser::storage::SlotGeneration::new(1).unwrap());
     assert!(store.committed_this_boot());
+}
+
+#[test]
+fn hypnos_runner_live_headroom_ages_skipped_hook_and_divider_guard_cleans_up_on_cancel() {
+    use core::cell::Cell;
+    use miser::wake_hooks::MAX_AGED_PRIORITY;
+
+    let mut lock = SleepLock::new();
+    let mut records = boot_records();
+    let mut bank = [0u32; 8];
+    let mut ready = Ready::boot(&mut lock, &mut records, &mut bank, Boot::Reset).unwrap();
+
+    let mut runner: HypnosRunner<4> = HypnosRunner::new(0, 0);
+    // Hook 0: exempt WDT (min_radio_headroom_us = 0)
+    assert!(runner.register(HookSpec {
+        id: 0,
+        priority: u8::MAX,
+        phase: WakePhase::PostWake,
+        interval_ms: 1_000,
+        budget_us: 50,
+        min_radio_headroom_us: 0,
+        max_overruns: 0,
+    }));
+    // Hook 1: battery OCV starting at 253 -> should age to 254 on live headroom skip without inflating runs!
+    assert!(runner.register(HookSpec {
+        id: 1,
+        priority: 253,
+        phase: WakePhase::PostWake,
+        interval_ms: 1_000,
+        budget_us: 300,
+        min_radio_headroom_us: 2_000,
+        max_overruns: 0,
+    }));
+
+    assert!(runner.register(HookSpec {
+        id: 2,
+        priority: 160,
+        phase: WakePhase::Overlap,
+        interval_ms: 1_000,
+        budget_us: 250,
+        min_radio_headroom_us: 2_000,
+        max_overruns: 0,
+    }));
+
+    // Live BLE headroom starts at 3_000 us during planning, then shrinks to 500 us before the first overlap hook.
+    let calls = Cell::new(0u8);
+    let ran_wdt = Cell::new(false);
+    let ran_batt = Cell::new(false);
+    {
+        let awake = ready.awake();
+        let rep = block_on(runner.run_forced_wake_live(
+            &awake.access,
+            || {
+                let c = calls.get();
+                calls.set(c + 1);
+                if c == 0 {
+                    Some(3_000)
+                } else {
+                    Some(500)
+                }
+            },
+            0,
+            async { 7u8 },
+            |id| {
+                let ran_wdt = &ran_wdt;
+                let ran_batt = &ran_batt;
+                async move {
+                    if id == 0 {
+                        ran_wdt.set(true);
+                    } else if id == 1 {
+                        ran_batt.set(true);
+                    }
+                    true
+                }
+            },
+        ))
+        .unwrap();
+        assert_eq!(rep.mandatory_output, 7);
+        assert_eq!(rep.overlap_executed, 0);
+        assert_eq!(rep.overlap_deferred, 1);
+        let stats = runner.scheduler().stats(2).unwrap();
+        assert_eq!((stats.runs, stats.skipped_headroom), (0, 1));
+        assert_eq!(rep.post_wake_executed, 1);
+        assert_eq!(rep.post_wake_deferred, 1);
+    }
+    assert!(ran_wdt.get() && !ran_batt.get());
+    let batt_stats = runner.scheduler().stats(1).unwrap();
+    assert_eq!(batt_stats.runs, 0);
+    assert_eq!(batt_stats.skipped_headroom, 1);
+    assert_eq!(
+        runner.scheduler().effective_priority(1),
+        Some(MAX_AGED_PRIORITY)
+    );
+
+    // Verify `run_divider_adc_guarded` turns divider OFF and releases NoLightSleep even if cancelled mid-read!
+    let divider_on_state = Cell::new(false);
+    struct NeverReady;
+    impl Future for NeverReady {
+        type Output = u16;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u16> {
+            Poll::Pending
+        }
+    }
+    {
+        let awake = ready.awake();
+        {
+            let mut fut = core::pin::pin!(run_divider_adc_guarded(
+                &awake.access,
+                Duration::from_ticks(0),
+                || divider_on_state.set(true),
+                || divider_on_state.set(false),
+                NeverReady,
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(divider_on_state.get());
+            assert_eq!(awake.access.lock().active_light_guards(), 1);
+            // Future dropped/cancelled here mid-conversion!
+        }
+        assert!(!divider_on_state.get());
+        assert_eq!(awake.access.lock().active_light_guards(), 0);
+    }
+
+    // Verify `scavenge_while_awake` cooperatively stuffs button-press ADC scans into an
+    // EPD panel-initialization `.await` window:
+    // - Holds `NoLightSleep` (`!can_light_sleep()`) ONLY during each ADC conversion,
+    // - Allows `LightSleep` (`can_light_sleep() && !can_deep_sleep()`) during the panel wait
+    //   between ADC samples, and
+    // - Stops immediately when panel init completes!
+    let button_reads = Cell::new(0u16);
+    {
+        let awake = ready.awake();
+        let lock_ref = awake.access.lock();
+        let panel_init = async {
+            embassy_time::Timer::after(Duration::from_millis(6)).await;
+            // Between ADC samples, LightSleep MUST be permitted while DeepSleep is blocked!
+            assert!(lock_ref.can_light_sleep());
+            assert!(!lock_ref.can_deep_sleep());
+            embassy_time::Timer::after(Duration::from_millis(6)).await;
+            42u8
+        };
+        let (panel_out, samples) = block_on(scavenge_while_awake(
+            &awake.access,
+            Duration::from_millis(4),
+            panel_init,
+            || {
+                let button_reads = &button_reads;
+                async move {
+                    // During the ADC conversion itself, `NoLightSleep` MUST be gated!
+                    assert!(!lock_ref.can_light_sleep());
+                    assert_eq!(lock_ref.active_light_guards(), 1);
+                    assert_eq!(lock_ref.active_deep_guards(), 1);
+                    button_reads.set(button_reads.get() + 1);
+                }
+            },
+        ))
+        .unwrap();
+        assert_eq!(panel_out, 42);
+        assert!(samples >= 2 && samples == button_reads.get());
+        assert!(lock_ref.can_deep_sleep());
+    }
+}
+
+#[test]
+fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel() {
+    use crate::runner::run_battery_ocv_guarded;
+    use core::cell::Cell;
+    use miser::battery::BatterySamplerPolicy;
+
+    let mut lock = SleepLock::new();
+    let mut records = boot_records();
+    let mut bank = [0u32; 8];
+    let mut ready = Ready::boot(&mut lock, &mut records, &mut bank, Boot::Reset).unwrap();
+    let awake = ready.awake();
+
+    let load_active = Cell::new(false);
+    let load_seq = Cell::new(u16::MAX);
+    let divider_on = Cell::new(false);
+    let read_invoked = Cell::new(false);
+
+    // 1. TX starts and finishes (wrapping `u16::MAX -> 0`) during `read_mv.await`:
+    //    must reject contaminated sample without touching EMA or cadence, and arm holdoff.
+    let mut sampler = BatterySamplerPolicy::new(50, 100, 2);
+    sampler.seed_idle_sample(4_000, u16::MAX);
+    let res = block_on(run_battery_ocv_guarded(
+        &awake.access,
+        &mut sampler,
+        || (load_active.get(), load_seq.get()),
+        Duration::from_millis(1),
+        || divider_on.set(true),
+        || divider_on.set(false),
+        async {
+            read_invoked.set(true);
+            // Simulate a brief TX starting & finishing mid-conversion (wrapping u16::MAX -> 0).
+            load_seq.set(load_seq.get().wrapping_add(1));
+            Some(3_500)
+        },
+    ))
+    .unwrap();
+    assert_eq!(res, None, "contaminated OCV sample must be rejected");
+    assert!(read_invoked.get());
+    assert!(!divider_on.get());
+    assert!(awake.access.lock().can_light_sleep());
+    assert_eq!(
+        sampler.ema_mv(),
+        Some(4_000),
+        "EMA must not be contaminated"
+    );
+    assert!(
+        !sampler.droop_settled(embassy_time::Instant::now().as_millis()),
+        "post-load droop holdoff must be armed after mid-conversion TX"
+    );
+
+    // 2. TX starts during `settle_delay`: must abort BEFORE invoking `read_mv`.
+    let mut sampler2 = BatterySamplerPolicy::new(50, 100, 2);
+    sampler2.seed_idle_sample(4_020, 10);
+    load_active.set(false);
+    load_seq.set(10);
+    read_invoked.set(false);
+    let res2 = block_on(async {
+        let sample_fut = run_battery_ocv_guarded(
+            &awake.access,
+            &mut sampler2,
+            || (load_active.get(), load_seq.get()),
+            Duration::from_millis(6),
+            || divider_on.set(true),
+            || divider_on.set(false),
+            async {
+                read_invoked.set(true);
+                Some(3_400)
+            },
+        );
+        let interfere_fut = async {
+            embassy_time::Timer::after(Duration::from_millis(2)).await;
+            load_active.set(true);
+            load_seq.set(11);
+        };
+        let (out, ()) = embassy_futures::join::join(sample_fut, interfere_fut).await;
+        out
+    })
+    .unwrap();
+    assert_eq!(res2, None);
+    assert!(
+        !read_invoked.get(),
+        "read_mv must not run if load starts during settle"
+    );
+    assert!(!divider_on.get());
+    assert!(awake.access.lock().can_light_sleep());
+    assert_eq!(sampler2.ema_mv(), Some(4_020));
+
+    // 3. Cancellation mid-settle: divider turns off, lock released, sampler untouched.
+    let mut sampler3 = BatterySamplerPolicy::new(50, 100, 2);
+    load_active.set(false);
+    load_seq.set(0);
+    block_on(async {
+        let sample_fut = run_battery_ocv_guarded(
+            &awake.access,
+            &mut sampler3,
+            || (load_active.get(), load_seq.get()),
+            Duration::from_millis(20),
+            || divider_on.set(true),
+            || divider_on.set(false),
+            async { Some(3_900) },
+        );
+        let cancel_fut = embassy_time::Timer::after(Duration::from_millis(2));
+        let _ = embassy_futures::select::select(sample_fut, cancel_fut).await;
+    });
+    assert!(!divider_on.get(), "divider must turn off on cancellation");
+    assert!(awake.access.lock().can_light_sleep());
+    assert_eq!(sampler3.ema_mv(), None);
+
+    // 4. Clean quiet sample succeeds and updates EMA.
+    let res4 = block_on(run_battery_ocv_guarded(
+        &awake.access,
+        &mut sampler3,
+        || (load_active.get(), load_seq.get()),
+        Duration::from_millis(1),
+        || divider_on.set(true),
+        || divider_on.set(false),
+        async { Some(3_980) },
+    ))
+    .unwrap();
+    assert_eq!(res4, Some(3_980));
+    assert_eq!(sampler3.ema_mv(), Some(3_980));
+    assert!(!divider_on.get());
+    assert!(awake.access.lock().can_light_sleep());
 }

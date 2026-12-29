@@ -4,11 +4,48 @@
 use core::future::Future;
 
 use embassy_futures::join::join;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_time::{Duration, Instant, Timer};
+use miser::battery::BatterySamplerPolicy;
 use miser::handoff::WakeAccess;
 use miser::sleep_lock::{SleepLock, SleepLockCapacityError};
 use miser::wake_hooks::{HookSpec, WakePlan, WakeQueue, WakeScheduler};
+
+#[derive(Clone, Copy)]
+enum OverlapStatus {
+    HeadroomSkipped,
+    Ran(bool),
+}
+
+/// Cancellation-safe RAII guard ensuring a switched battery divider turns off on return or drop.
+struct DividerCleanup<Off: FnOnce()> {
+    off: Option<Off>,
+}
+
+impl<Off: FnOnce()> DividerCleanup<Off> {
+    fn new(off: Off) -> Self {
+        Self { off: Some(off) }
+    }
+}
+
+impl<Off: FnOnce()> Drop for DividerCleanup<Off> {
+    fn drop(&mut self) {
+        if let Some(off) = self.off.take() {
+            off();
+        }
+    }
+}
+
+/// Reason [`wait_for_wake_or_opportunity`] woke from idle light-sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeTrigger {
+    /// Scheduled poll/maintenance deadline (`next_poll_at`) elapsed.
+    Scheduled,
+    /// External input edge or command signal (e.g. button GPIO edge, VBUS change, `CMD_POWER_OFF`).
+    ExternalInput,
+    /// Opportunistic radio/BLE wake slot (`WAKE_OPPORTUNITY` signal) — use `early_window_ms > 0`.
+    RadioOpportunity,
+}
 
 /// Outcome summary of one standalone maintenance wake cycle (no mandatory radio/app work).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +92,12 @@ impl<const N: usize> HypnosRunner<N> {
         self.queue.enqueue(id)
     }
 
+    /// Drain a bitmask of hook IDs enqueued by sibling cooperative tasks or ISRs
+    /// (for example via `miser::wake_hooks::AtomicWakeQueue::take_mask()`).
+    pub fn drain_external_mask(&mut self, mask: u32) {
+        self.scheduler.drain_mask(mask);
+    }
+
     pub const fn scheduler(&self) -> &WakeScheduler<N> {
         &self.scheduler
     }
@@ -73,45 +116,58 @@ impl<const N: usize> HypnosRunner<N> {
         Some(delta_us.min(u64::from(u32::MAX)) as u32)
     }
 
-    fn hook_headroom_ok(&self, id: u8, now: Instant, next_radio_deadline: Option<Instant>) -> bool {
+    fn hook_headroom_ok(&self, id: u8, avail_headroom_us: Option<u32>) -> bool {
         let req = self.scheduler.required_headroom_us(id);
         if req == 0 {
             return true;
         }
-        Self::headroom_until(now, next_radio_deadline).is_none_or(|avail| avail >= req)
+        avail_headroom_us.is_none_or(|avail| avail >= req)
     }
 
-    fn record_overlap_outcomes(&mut self, results: &[(u8, u32, bool)], finish_ms: u64) -> (u8, u8) {
+    fn record_overlap_outcomes(
+        &mut self,
+        results: &[(u8, u32, OverlapStatus)],
+        finish_ms: u64,
+    ) -> (u8, u8) {
         let mut executed: u8 = 0;
         let mut deferred: u8 = 0;
-        for &(id, elapsed_us, completed) in results {
-            let _ = self
-                .scheduler
-                .record_completion_with_status(id, finish_ms, elapsed_us, completed);
-            if completed {
-                executed = executed.saturating_add(1);
-            } else {
-                deferred = deferred.saturating_add(1);
+        for &(id, elapsed_us, status) in results {
+            match status {
+                OverlapStatus::HeadroomSkipped => {
+                    let _ = self.scheduler.record_headroom_skip(id, finish_ms);
+                    deferred = deferred.saturating_add(1);
+                }
+                OverlapStatus::Ran(completed) => {
+                    let _ = self
+                        .scheduler
+                        .record_completion_with_status(id, finish_ms, elapsed_us, completed);
+                    if completed {
+                        executed = executed.saturating_add(1);
+                    } else {
+                        deferred = deferred.saturating_add(1);
+                    }
+                }
             }
         }
         (executed, deferred)
     }
 
-    async fn run_headroom_checked_hook<HookFn, HookFut>(
+    async fn run_headroom_checked_hook<HeadroomFn, HookFn, HookFut>(
         &mut self,
         id: u8,
-        next_radio_deadline: Option<Instant>,
+        live_headroom_us: &mut HeadroomFn,
         run_hook: &mut HookFn,
     ) -> bool
     where
+        HeadroomFn: FnMut() -> Option<u32>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
         let check_now = Instant::now();
-        if !self.hook_headroom_ok(id, check_now, next_radio_deadline) {
-            let _ =
-                self.scheduler
-                    .record_completion_with_status(id, check_now.as_millis(), 0, false);
+        if !self.hook_headroom_ok(id, live_headroom_us()) {
+            let _ = self
+                .scheduler
+                .record_headroom_skip(id, check_now.as_millis());
             return false;
         }
         let completed = run_hook(id).await;
@@ -133,14 +189,15 @@ impl<const N: usize> HypnosRunner<N> {
         reqs
     }
 
-    async fn run_overlap_hooks<HookFn, HookFut>(
+    async fn run_overlap_hooks<HeadroomFn, HookFn, HookFut>(
         ids: &[u8],
         overlap_req: &[u32; N],
-        next_radio_deadline: Option<Instant>,
-        results: &mut [(u8, u32, bool); N],
+        live_headroom_us: &mut HeadroomFn,
+        results: &mut [(u8, u32, OverlapStatus); N],
         run_hook: &mut HookFn,
     ) -> usize
     where
+        HeadroomFn: FnMut() -> Option<u32>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
@@ -148,31 +205,33 @@ impl<const N: usize> HypnosRunner<N> {
         for (idx, &id) in ids.iter().enumerate() {
             let start = Instant::now();
             let req = overlap_req.get(idx).copied().unwrap_or(0);
-            let headroom_short = idx > 0
-                && req > 0
-                && matches!(Self::headroom_until(start, next_radio_deadline), Some(h) if h < req);
+            // Mandatory work can consume headroom even before the first overlap hook.
+            let headroom_short = req > 0 && matches!(live_headroom_us(), Some(h) if h < req);
             if headroom_short {
-                results[recorded] = (id, 0, false);
-                recorded += 1;
+                if recorded < N {
+                    results[recorded] = (id, 0, OverlapStatus::HeadroomSkipped);
+                    recorded += 1;
+                }
                 continue;
             }
             let completed = run_hook(id).await;
             let elapsed_us = start.elapsed().as_micros().min(u64::from(u32::MAX)) as u32;
             if recorded < N {
-                results[recorded] = (id, elapsed_us, completed);
+                results[recorded] = (id, elapsed_us, OverlapStatus::Ran(completed));
                 recorded += 1;
             }
         }
         recorded
     }
 
-    async fn run_sequential_hooks<HookFn, HookFut>(
+    async fn run_sequential_hooks<HeadroomFn, HookFn, HookFut>(
         &mut self,
         ids: &[u8],
-        next_radio_deadline: Option<Instant>,
+        live_headroom_us: &mut HeadroomFn,
         run_hook: &mut HookFn,
     ) -> (u8, u8)
     where
+        HeadroomFn: FnMut() -> Option<u32>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
@@ -180,7 +239,7 @@ impl<const N: usize> HypnosRunner<N> {
         let mut deferred: u8 = 0;
         for &id in ids {
             if self
-                .run_headroom_checked_hook(id, next_radio_deadline, run_hook)
+                .run_headroom_checked_hook(id, live_headroom_us, run_hook)
                 .await
             {
                 executed = executed.saturating_add(1);
@@ -191,45 +250,45 @@ impl<const N: usize> HypnosRunner<N> {
         (executed, deferred)
     }
 
-    /// Run a forced-awake cycle under a `SleepLock::acquire_no_light_sleep()` guard.
+    /// Run a forced-awake cycle querying live radio/BLE guard headroom dynamically
+    /// (e.g. `esp_radio::ble::od_until_guard_us()`) before planning and before each hook.
     ///
-    /// - Launches planned `Overlap` hooks concurrently with `mandatory` via [`join`],
-    ///   re-checking live headroom before subsequent `Overlap` hooks (`idx > 0`).
-    /// - Re-checks live headroom before every planned `PostWake` hook, cleanly deferring
-    ///   hooks whose required headroom is no longer available.
-    /// - Always releases the `SleepLock` guard when returning or when the future is dropped.
-    pub async fn run_forced_wake<Mandatory, Out, HookFn, HookFut>(
+    /// Mid-wake headroom skips age the skipped hook's priority (`<= 254`) via
+    /// [`WakeScheduler::record_headroom_skip`] without inflating `HookStats::runs`.
+    pub async fn run_forced_wake_live<Mandatory, Out, HeadroomFn, HookFn, HookFut>(
         &mut self,
         access: &WakeAccess<'_>,
-        next_radio_deadline: Option<Instant>,
+        mut live_headroom_us: HeadroomFn,
         early_window_ms: u32,
         mandatory: Mandatory,
         mut run_hook: HookFn,
     ) -> Result<WakeCycleReport<N, Out>, SleepLockCapacityError>
     where
         Mandatory: Future<Output = Out>,
+        HeadroomFn: FnMut() -> Option<u32>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
         let _light_guard = access.lock().acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
-        let headroom = Self::headroom_until(now, next_radio_deadline);
+        let headroom = live_headroom_us();
         let plan = self
             .scheduler
             .plan_opportunistic(now.as_millis(), 0, headroom, early_window_ms);
 
         let overlap_req = self.overlap_required_headrooms(plan.overlap.as_slice());
-        let mut overlap_results = [(0u8, 0u32, false); N];
-        let overlap_fut = Self::run_overlap_hooks(
-            plan.overlap.as_slice(),
-            &overlap_req,
-            next_radio_deadline,
-            &mut overlap_results,
-            &mut run_hook,
-        );
-
-        let (mandatory_output, overlap_recorded) = join(mandatory, overlap_fut).await;
+        let mut overlap_results = [(0u8, 0u32, OverlapStatus::Ran(false)); N];
+        let (mandatory_output, overlap_recorded) = {
+            let overlap_fut = Self::run_overlap_hooks(
+                plan.overlap.as_slice(),
+                &overlap_req,
+                &mut live_headroom_us,
+                &mut overlap_results,
+                &mut run_hook,
+            );
+            join(mandatory, overlap_fut).await
+        };
         let finish_ms = Instant::now().as_millis();
         let recorded = overlap_recorded.min(plan.overlap.len());
         let (overlap_executed, overlap_deferred) =
@@ -237,7 +296,7 @@ impl<const N: usize> HypnosRunner<N> {
         let (post_wake_executed, post_wake_deferred) = self
             .run_sequential_hooks(
                 plan.post_wake.as_slice(),
-                next_radio_deadline,
+                &mut live_headroom_us,
                 &mut run_hook,
             )
             .await;
@@ -252,41 +311,63 @@ impl<const N: usize> HypnosRunner<N> {
         })
     }
 
-    /// Run all due or queued maintenance hooks in a standalone wake cycle (without mandatory
-    /// radio/app work) under a `SleepLock::acquire_no_light_sleep()` guard.
-    ///
-    /// - Drains `WakeQueue` and plans hooks via `WakeScheduler::plan_opportunistic` against
-    ///   live `headroom_until(now, next_radio_deadline)`.
-    /// - Re-checks live headroom before every hook (both `Overlap` and `PostWake` phases) so
-    ///   maintenance never encroaches on an upcoming radio/app deadline.
-    /// - Records exact `elapsed_us` and completion status back into `WakeScheduler` (preserving
-    ///   overrun suspension) and releases `SleepLock` on return or future drop.
-    pub async fn run_standalone_due<HookFn, HookFut>(
+    /// Run a forced-awake cycle against a fixed `next_radio_deadline` under `NoLightSleep`.
+    pub async fn run_forced_wake<Mandatory, Out, HookFn, HookFut>(
         &mut self,
         access: &WakeAccess<'_>,
         next_radio_deadline: Option<Instant>,
         early_window_ms: u32,
+        mandatory: Mandatory,
+        run_hook: HookFn,
+    ) -> Result<WakeCycleReport<N, Out>, SleepLockCapacityError>
+    where
+        Mandatory: Future<Output = Out>,
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        self.run_forced_wake_live(
+            access,
+            || Self::headroom_until(Instant::now(), next_radio_deadline),
+            early_window_ms,
+            mandatory,
+            run_hook,
+        )
+        .await
+    }
+
+    /// Run all due or queued maintenance hooks in a standalone wake cycle querying live
+    /// radio/BLE guard headroom before planning and before every hook.
+    pub async fn run_standalone_due_live<HeadroomFn, HookFn, HookFut>(
+        &mut self,
+        access: &WakeAccess<'_>,
+        mut live_headroom_us: HeadroomFn,
+        early_window_ms: u32,
         mut run_hook: HookFn,
     ) -> Result<StandaloneWakeReport<N>, SleepLockCapacityError>
     where
+        HeadroomFn: FnMut() -> Option<u32>,
         HookFn: FnMut(u8) -> HookFut,
         HookFut: Future<Output = bool>,
     {
         let _light_guard = access.lock().acquire_no_light_sleep()?;
         let now = Instant::now();
         self.scheduler.drain_queue(&mut self.queue);
-        let headroom = Self::headroom_until(now, next_radio_deadline);
+        let headroom = live_headroom_us();
         let plan = self
             .scheduler
             .plan_opportunistic(now.as_millis(), 0, headroom, early_window_ms);
 
         let (ov_exec, ov_def) = self
-            .run_sequential_hooks(plan.overlap.as_slice(), next_radio_deadline, &mut run_hook)
+            .run_sequential_hooks(
+                plan.overlap.as_slice(),
+                &mut live_headroom_us,
+                &mut run_hook,
+            )
             .await;
         let (pw_exec, pw_def) = self
             .run_sequential_hooks(
                 plan.post_wake.as_slice(),
-                next_radio_deadline,
+                &mut live_headroom_us,
                 &mut run_hook,
             )
             .await;
@@ -296,6 +377,27 @@ impl<const N: usize> HypnosRunner<N> {
             executed: ov_exec.saturating_add(pw_exec),
             deferred: ov_def.saturating_add(pw_def),
         })
+    }
+
+    /// Run all due or queued maintenance hooks against a fixed `next_radio_deadline`.
+    pub async fn run_standalone_due<HookFn, HookFut>(
+        &mut self,
+        access: &WakeAccess<'_>,
+        next_radio_deadline: Option<Instant>,
+        early_window_ms: u32,
+        run_hook: HookFn,
+    ) -> Result<StandaloneWakeReport<N>, SleepLockCapacityError>
+    where
+        HookFn: FnMut(u8) -> HookFut,
+        HookFut: Future<Output = bool>,
+    {
+        self.run_standalone_due_live(
+            access,
+            || Self::headroom_until(Instant::now(), next_radio_deadline),
+            early_window_ms,
+            run_hook,
+        )
+        .await
     }
 
     /// Sleep until `deadline`, waking early to service any due maintenance hooks (`RC_CAL_HOOK_ID`,
@@ -366,13 +468,187 @@ impl<const N: usize> HypnosRunner<N> {
         };
         Timer::after(wait).await;
     }
+}
 
-    /// Wait until `lock.can_deep_sleep()` becomes `true` or `timeout` elapses.
-    /// Returns `true` if deep sleep became permitted before timeout.
-    pub async fn wait_for_deep_sleep_window(lock: &SleepLock, timeout: Duration) -> bool {
-        matches!(
-            select(lock.wait_can_deep_sleep(), Timer::after(timeout)).await,
-            Either::First(())
-        )
+/// Wait until `next_poll_at` elapses, an external input/button/VBUS edge fires, OR a
+/// BLE/radio opportunistic wake signal arrives (`WAKE_OPPORTUNITY.wait()`).
+///
+/// Returns [`WakeTrigger::RadioOpportunity`] when woken by the radio opportunity signal so
+/// the caller can pass a non-zero `early_window_ms` to [`HypnosRunner::run_forced_wake_live`] /
+/// [`HypnosRunner::run_standalone_due_live`].
+pub async fn wait_for_wake_or_opportunity<InputFut, OppFut>(
+    next_poll_at: Instant,
+    input_wake: InputFut,
+    radio_opportunity: OppFut,
+) -> WakeTrigger
+where
+    InputFut: Future<Output = ()>,
+    OppFut: Future<Output = ()>,
+{
+    match select3(Timer::at(next_poll_at), input_wake, radio_opportunity).await {
+        Either3::First(()) => WakeTrigger::Scheduled,
+        Either3::Second(()) => WakeTrigger::ExternalInput,
+        Either3::Third(()) => WakeTrigger::RadioOpportunity,
     }
+}
+
+/// Wait until `lock.can_deep_sleep()` becomes `true` or `timeout` elapses.
+/// Returns `true` if deep sleep became permitted before timeout.
+pub async fn wait_for_deep_sleep_window(lock: &SleepLock, timeout: Duration) -> bool {
+    matches!(
+        select(lock.wait_can_deep_sleep(), Timer::after(timeout)).await,
+        Either::First(())
+    )
+}
+
+/// Run `mandatory` (e.g. EPD panel initialization, preheat, or BUSY wait) while
+/// cooperatively stuffing `scavenge_step` (e.g. resistor-ladder button-press SAR ADC
+/// sampling) into `mandatory`'s `.await` idle stalls — **without blocking `LightSleep`
+/// between ADC reads**.
+///
+/// - Holds `NoDeepSleep` across `mandatory` so SRAM and timers stay alive, while leaving
+///   `LightSleep` **enabled** during `mandatory`'s waits and `poll_interval` sleeps.
+/// - Acquires `NoLightSleep` **strictly around each `scavenge_step().await`** so auto
+///   light-sleep (e.g. ESP32-C3) cannot power down the APB/SAR ADC domain mid-conversion,
+///   dropping `NoLightSleep` immediately before sleeping `poll_interval`.
+/// - Stops the instant `mandatory` completes (via [`select`]) so total wait time is
+///   never extended.
+pub async fn scavenge_while_awake<Mandatory, Out, StepFn, StepFut>(
+    access: &WakeAccess<'_>,
+    poll_interval: Duration,
+    mandatory: Mandatory,
+    mut scavenge_step: StepFn,
+) -> Result<(Out, u16), SleepLockCapacityError>
+where
+    Mandatory: Future<Output = Out>,
+    StepFn: FnMut() -> StepFut,
+    StepFut: Future<Output = ()>,
+{
+    let _deep_guard = access.lock().acquire_no_deep_sleep()?;
+    let mut samples: u16 = 0;
+    let mut loop_err: Option<SleepLockCapacityError> = None;
+    let scavenge_loop = async {
+        loop {
+            let adc_guard = match access.lock().acquire_no_light_sleep() {
+                Ok(g) => g,
+                Err(e) => {
+                    loop_err = Some(e);
+                    return;
+                }
+            };
+            scavenge_step().await;
+            drop(adc_guard);
+            samples = samples.saturating_add(1);
+            if poll_interval.as_ticks() == 0 {
+                core::future::pending::<()>().await;
+            } else {
+                Timer::after(poll_interval).await;
+            }
+        }
+    };
+    match select(mandatory, scavenge_loop).await {
+        Either::First(out) => Ok((out, samples)),
+        Either::Second(()) => Err(loop_err.unwrap_or(SleepLockCapacityError::LightCounterFull)),
+    }
+}
+
+/// Run an async SAR ADC read under a `SleepLock::acquire_no_light_sleep()` guard so
+/// auto light-sleep (e.g. ESP32-C3) cannot power down the APB/ADC domain mid-conversion.
+pub async fn run_adc_guarded<Fut, Out>(
+    access: &WakeAccess<'_>,
+    read_adc: Fut,
+) -> Result<Out, SleepLockCapacityError>
+where
+    Fut: Future<Output = Out>,
+{
+    let _adc_guard = access.lock().acquire_no_light_sleep()?;
+    Ok(read_adc.await)
+}
+
+/// Run an async switched-divider SAR ADC read under `SleepLock::acquire_no_light_sleep()`.
+///
+/// Decoupled from quiet-window OCV policy: requires only `NoLightSleep` so the APB/ADC domain
+/// stays powered across `settle_delay` and `read_mv`, while RAII `Drop` guarantees the switched
+/// divider turns off unconditionally on return, `None`, or future cancellation.
+pub async fn run_divider_adc_guarded<On, Off, Fut, Out>(
+    access: &WakeAccess<'_>,
+    settle_delay: Duration,
+    divider_on: On,
+    divider_off: Off,
+    read_adc: Fut,
+) -> Result<Out, SleepLockCapacityError>
+where
+    On: FnOnce(),
+    Off: FnOnce(),
+    Fut: Future<Output = Out>,
+{
+    let _adc_guard = access.lock().acquire_no_light_sleep()?;
+    divider_on();
+    let _divider = DividerCleanup::new(divider_off);
+    if settle_delay.as_ticks() > 0 {
+        Timer::after(settle_delay).await;
+    }
+    Ok(read_adc.await)
+}
+
+/// Perform a droop-gated, cancellation-safe idle-OCV battery sample under `NoLightSleep`.
+///
+/// Revalidates live `(load_active, load_seq)` via `read_load` **before** enabling the divider,
+/// **after** `settle_delay`, and **after** `read_mv.await`:
+/// - Rejects without touching `batt_en` or `SleepLock` if a load or holdoff is active up front.
+/// - If any sibling TX/EPD load starts (or starts and finishes, advancing `load_seq`, including
+///   across `u16::MAX -> 0` wrap) during divider settling or ADC conversion, syncs `sampler` and
+///   discards the contaminated reading without updating EMA or successful-sample cadence.
+/// - Cancelling the future at any `.await` turns off the divider via `DividerCleanup` and
+///   releases `NoLightSleep` without mutating `sampler`.
+pub async fn run_battery_ocv_guarded<LoadFn, On, Off, Fut>(
+    access: &WakeAccess<'_>,
+    sampler: &mut BatterySamplerPolicy,
+    read_load: LoadFn,
+    settle_delay: Duration,
+    divider_on: On,
+    divider_off: Off,
+    read_mv: Fut,
+) -> Result<Option<u16>, SleepLockCapacityError>
+where
+    LoadFn: Fn() -> (bool, u16),
+    On: FnOnce(),
+    Off: FnOnce(),
+    Fut: Future<Output = Option<u16>>,
+{
+    let start_ms = Instant::now().as_millis();
+    let (active_before, seq_before) = read_load();
+    sampler.sync_load_state(active_before, seq_before, start_ms);
+    if !sampler.can_sample(start_ms) {
+        return Ok(None);
+    }
+
+    let _adc_guard = access.lock().acquire_no_light_sleep()?;
+    divider_on();
+    let _divider = DividerCleanup::new(divider_off);
+    if settle_delay.as_ticks() > 0 {
+        Timer::after(settle_delay).await;
+    }
+
+    let mid_ms = Instant::now().as_millis();
+    let (active_mid, seq_mid) = read_load();
+    let mid_contaminated = active_mid || seq_mid != seq_before;
+    sampler.sync_load_state(active_mid, seq_mid, mid_ms);
+    if mid_contaminated || !sampler.can_sample(mid_ms) {
+        return Ok(None);
+    }
+
+    let Some(mv) = read_mv.await else {
+        return Ok(None);
+    };
+
+    let end_ms = Instant::now().as_millis();
+    let (active_after, seq_after) = read_load();
+    let end_contaminated = active_after || seq_after != seq_before;
+    sampler.sync_load_state(active_after, seq_after, end_ms);
+    if end_contaminated || !sampler.can_sample(end_ms) {
+        return Ok(None);
+    }
+
+    Ok(sampler.record_sample(end_ms, mv))
 }

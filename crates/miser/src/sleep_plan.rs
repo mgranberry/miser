@@ -159,6 +159,18 @@ impl IdleSleepTracker {
         }
     }
 
+    pub const fn idle_ms(&self) -> u32 {
+        self.idle_ms
+    }
+
+    pub const fn uptime_ms(&self) -> u32 {
+        self.uptime_ms
+    }
+
+    pub fn reset_idle(&mut self) {
+        self.idle_ms = 0;
+    }
+
     /// Advance uptime by `elapsed_ms`, reset or accumulate idle time, and return `true`
     /// when `deep_sleep_time_seconds > 0`, `sleep_timeout_ms > 0`, and both idle and
     /// `min_wake_time_seconds` thresholds have been reached.
@@ -243,9 +255,9 @@ pub struct SleepPinPlan {
     pub power_rail: Option<PowerRailConfig>,
     pub power_latch: PowerLatchMode,
     pub sleep_holds: [Option<SleepHoldPin>; MAX_SLEEP_HOLD_PINS],
-    pub sleep_hold_count: usize,
+    pub sleep_hold_count: u8,
     pub wake_inputs: [Option<ResolvedDigitalInput>; MAX_DIGITAL_INPUTS],
-    pub wake_input_count: usize,
+    pub wake_input_count: u8,
     pub has_analog_wake: bool,
 }
 
@@ -272,8 +284,9 @@ impl SleepPinPlan {
     /// Returns `true` when at least one `wake_inputs` slot within `0..wake_input_count`
     /// is `Some(input)` with `input.wake_enabled` and `input.pin <= max_pin`.
     pub const fn has_enabled_digital_wake_up_to(&self, max_pin: u8) -> bool {
-        let len = if self.wake_input_count < MAX_DIGITAL_INPUTS {
-            self.wake_input_count
+        let count = self.wake_input_count as usize;
+        let len = if count < MAX_DIGITAL_INPUTS {
+            count
         } else {
             MAX_DIGITAL_INPUTS
         };
@@ -302,8 +315,9 @@ impl SleepPinPlan {
         if self.has_analog_wake {
             return true;
         }
-        let len = if self.wake_input_count < MAX_DIGITAL_INPUTS {
-            self.wake_input_count
+        let count = self.wake_input_count as usize;
+        let len = if count < MAX_DIGITAL_INPUTS {
+            count
         } else {
             MAX_DIGITAL_INPUTS
         };
@@ -332,8 +346,9 @@ impl SleepPinPlan {
     /// is a powered-subsystem wake source (`pin <= max_pin`, `wake_enabled == true`,
     /// `WakePinKind::PoweredSubsystem`, e.g., LoRa `DIO1` or EPD `BUSY`).
     pub const fn has_powered_subsystem_wake_up_to(&self, max_pin: u8) -> bool {
-        let len = if self.wake_input_count < MAX_DIGITAL_INPUTS {
-            self.wake_input_count
+        let count = self.wake_input_count as usize;
+        let len = if count < MAX_DIGITAL_INPUTS {
+            count
         } else {
             MAX_DIGITAL_INPUTS
         };
@@ -422,14 +437,14 @@ impl SleepPinPlan {
     /// Bounded slice of active sleep-hold entries (clamps `sleep_hold_count`).
     #[inline]
     pub fn sleep_holds(&self) -> &[Option<SleepHoldPin>] {
-        let len = self.sleep_hold_count.min(MAX_SLEEP_HOLD_PINS);
+        let len = (self.sleep_hold_count as usize).min(MAX_SLEEP_HOLD_PINS);
         &self.sleep_holds[..len]
     }
 
     /// Bounded slice of active wake-input entries (clamps `wake_input_count`).
     #[inline]
     pub fn wake_inputs(&self) -> &[Option<ResolvedDigitalInput>] {
-        let len = self.wake_input_count.min(MAX_DIGITAL_INPUTS);
+        let len = (self.wake_input_count as usize).min(MAX_DIGITAL_INPUTS);
         &self.wake_inputs[..len]
     }
 

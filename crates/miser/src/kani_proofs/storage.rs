@@ -178,8 +178,8 @@ impl<const CAP: usize> NorFlashRegion for TornNorMock<CAP> {
 /// wraparound, 4-sample ring rotation (killing frozen-index bugs!), and EMA bounds.
 #[kani::proof]
 fn proof_battery_sampler_rotation_holdoff_and_ema_bounds() {
-    let holdoff: u64 = kani::any();
-    let interval: u64 = kani::any();
+    let holdoff: u32 = kani::any();
+    let interval: u32 = kani::any();
     let shift: u8 = kani::any();
     let seq0: u16 = kani::any();
     kani::assume(holdoff > 0 && holdoff <= 5_000 && interval > 0 && interval <= 5_000);
@@ -191,23 +191,23 @@ fn proof_battery_sampler_rotation_holdoff_and_ema_bounds() {
     pol.sync_load_state(true, seq0, 1_000);
     assert!(!pol.can_sample(1_000) && pol.record_sample(1_000, 3_800).is_none());
     pol.sync_load_state(false, seq0.wrapping_add(1), 1_200);
-    assert!(!pol.can_sample(1_200 + holdoff - 1));
+    assert!(!pol.can_sample(1_200 + u64::from(holdoff) - 1));
 
     // Feed 5 samples: 3 initial high readings followed by 2 low readings; ring MUST rotate
     // so median3 drops to the new low value on sample 5!
     let hi: u16 = kani::any();
     let lo: u16 = kani::any();
     kani::assume(lo < hi && hi <= 5_000);
-    let mut t = 1_200 + holdoff;
+    let mut t = 1_200 + u64::from(holdoff);
     assert!(pol.record_sample(t, hi) == Some(hi));
-    t += interval;
+    t += u64::from(interval);
     assert!(pol.record_sample(t, hi) == Some(hi));
-    t += interval;
+    t += u64::from(interval);
     assert!(pol.record_sample(t, hi) == Some(hi));
-    t += interval;
+    t += u64::from(interval);
     let e4 = pol.record_sample(t, lo).expect("sample 4 accepted");
     assert!(e4 == hi); // median(lo, hi, hi) == hi (single low spike still filtered!)
-    t += interval;
+    t += u64::from(interval);
     let e5 = pol.record_sample(t, lo).expect("sample 5 accepted");
     // Now 2 of 3 window slots hold `lo`, so median MUST drop to `lo` and match exact rounded EMA!
     let alp = pol.ema_alpha_shift() as u32;

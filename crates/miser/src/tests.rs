@@ -201,7 +201,7 @@ fn sleep_pin_plan_clamps_counts_and_idle_audit_preserves_raw_detail() {
         pin: 64,
         high: false,
     });
-    plan.sleep_hold_count = usize::MAX;
+    plan.sleep_hold_count = u8::MAX;
     plan.wake_inputs[0] = Some(ResolvedDigitalInput::unconditional(
         0,
         4,
@@ -209,7 +209,7 @@ fn sleep_pin_plan_clamps_counts_and_idle_audit_preserves_raw_detail() {
         true,
         true,
     ));
-    plan.wake_input_count = MAX_DIGITAL_INPUTS + 5;
+    plan.wake_input_count = (MAX_DIGITAL_INPUTS + 5) as u8;
 
     assert!(plan.can_enter_deep_sleep());
     assert_eq!(plan.sleep_holds().len(), MAX_SLEEP_HOLD_PINS);
@@ -635,4 +635,385 @@ fn rtc_staging_tx_silent_drop_trips_drop_bomb() {
     let mut alloc = RtcAllocator::for_bank(&bank);
     let handle: RtcSlotHandle<WordVal> = alloc.carve().expect("carve");
     let _tx = handle.begin_stash(&mut bank).expect("begin_stash");
+}
+
+#[test]
+fn scavenge_session_composes_real_sleep_lock_scheduler_battery_and_idle_tracker() {
+    use crate::scavenge::{
+        BatterySkipReason, PowerState, ScavengeConfig, ScavengeSession, WakeSource,
+    };
+    use crate::sleep_lock::SleepLock;
+    use crate::wake_hooks::MAX_AGED_PRIORITY;
+
+    let lock = SleepLock::new();
+    let cfg = ScavengeConfig {
+        tick_ms: 1_000,
+        post_load_holdoff_ticks: 1,
+        base_batt_prio: 253,
+        req_ble_headroom_us: 2_000,
+        idle_deep_sleep_ticks: 2,
+        batt_ema_shift: 2,
+    };
+    let mut s = ScavengeSession::new(&lock, cfg);
+    assert_eq!(s.power(), PowerState::LightSleep);
+
+    // 1. Panel-start heavy load: ladder ADC runs without RC cal, decoupled switched-divider ADC
+    //    succeeds under NoLightSleep even during heavy load, while OCV battery sampling holds off!
+    assert!(s.begin_panel_start(3_000).unwrap());
+    assert_eq!(s.wake_source(), WakeSource::PanelStart);
+    assert_eq!(lock.active_light_guards(), 1);
+    assert_eq!(lock.active_deep_guards(), 1);
+
+    let ladder = s.begin_ladder_adc().unwrap().unwrap();
+    assert!(!ladder.overlap_rc_cal());
+    assert_eq!(lock.active_light_guards(), 2);
+    s.finish_ladder_adc(ladder, 3_000).unwrap();
+
+    let sw_div = s.begin_switched_adc().unwrap().unwrap();
+    assert!(s.divider_enabled() && s.heavy_load_active() && lock.active_light_guards() == 2);
+    s.finish_switched_adc(sw_div).unwrap();
+    assert!(!s.divider_enabled() && lock.active_light_guards() == 1);
+
+    assert_eq!(
+        s.try_begin_battery_ocv().unwrap_err(),
+        BatterySkipReason::LoadDroopHoldoff
+    );
+    assert!(s.end_panel_load());
+    assert_eq!(s.droop_holdoff_ticks(), 1);
+    assert!(s.return_to_light_sleep());
+
+    // 2. BLE connect + disconnect wake slot: ladder ADC overlaps RC_CAL, shrunk BLE headroom
+    //    runs exempt WDT and ages HOOK_BATTERY up to MAX_AGED_PRIORITY = 254 clamp!
+    assert!(s.on_ble_connect().unwrap());
+    assert_eq!(lock.active_deep_guards(), 1);
+    assert!(s.on_ble_disconnect_opportunity(3_000).unwrap());
+    assert_eq!(lock.active_deep_guards(), 0);
+    let ladder2 = s.begin_ladder_adc().unwrap().unwrap();
+    assert!(ladder2.overlap_rc_cal());
+    s.finish_ladder_adc(ladder2, 1_000).unwrap();
+    assert!(s.run_exempt_wdt());
+    assert!(s.return_to_light_sleep());
+
+    assert!(s.tick_settled(3_000));
+    assert_eq!(s.droop_holdoff_ticks(), 0);
+    assert!(s.enter_ble_slot(1_000).unwrap());
+    assert_eq!(
+        s.try_begin_battery_ocv().unwrap_err(),
+        BatterySkipReason::TightBleHeadroom
+    );
+    assert_eq!(s.batt_prio(), MAX_AGED_PRIORITY);
+    assert!(s.return_to_light_sleep());
+
+    assert!(s.tick_settled(3_000));
+    assert!(s.enter_ble_slot(1_000).unwrap());
+    assert_eq!(
+        s.try_begin_battery_ocv().unwrap_err(),
+        BatterySkipReason::TightBleHeadroom
+    );
+    assert_eq!(s.batt_prio(), MAX_AGED_PRIORITY);
+    assert!(s.return_to_light_sleep());
+
+    // 3. Quiet idle-timer wake after holdoff settled: abort cleans up divider, then OCV succeeds -> DeepSleep!
+    assert!(s.tick_settled(3_000));
+    assert!(s.enter_idle_timer(3_000).unwrap());
+    let ocv_abort = s.try_begin_battery_ocv().unwrap();
+    assert!(s.divider_enabled() && lock.active_light_guards() == 2);
+    s.abort_battery_ocv(ocv_abort).unwrap();
+    assert!(!s.divider_enabled() && s.batt_due());
+
+    let ocv_ok = s.try_begin_battery_ocv().unwrap();
+    assert_eq!(s.finish_battery_ocv(ocv_ok, 3_980).unwrap(), Some(3_980));
+    assert_eq!(s.batt_prio(), 253);
+    assert!(s.return_to_light_sleep());
+    assert!(s.try_enter_deep_sleep());
+    assert_eq!(s.power(), PowerState::DeepSleep);
+    assert!(s.teardown());
+}
+
+#[test]
+fn deadline_slot_singleton_and_bounded_table_retain_semantics() {
+    use crate::handoff::SleepHold;
+    use crate::table::{BoundedTable, TableEntry, UpsertOutcome};
+    use crate::timer::DeadlineSlot;
+
+    let mut hold = DeadlineSlot::new();
+    assert!(!hold.arm_hold_at(100, 250, |_| false));
+    assert_eq!(hold.sleep_hold(), SleepHold::HoldWarmSram);
+    assert_eq!(
+        hold.poll_retry_at(300, |at| at == 300),
+        SleepHold::HoldWarmSram
+    );
+    assert!(hold.take_due_at(300));
+    assert_eq!(hold.sleep_hold(), SleepHold::Idle);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Item(u8, u8);
+    impl TableEntry for Item {
+        type Key = u8;
+        type Tier = u8;
+        fn key(&self) -> u8 {
+            self.0
+        }
+        fn tier(&self) -> u8 {
+            self.1
+        }
+        fn eviction_rank(&self) -> u32 {
+            u32::from(self.0)
+        }
+        fn is_high_tier(&self) -> bool {
+            self.1 >= 2
+        }
+        fn refresh_from(&mut self, inc: Self) {
+            if inc.1 > self.1 {
+                self.1 = inc.1;
+            }
+        }
+    }
+    let mut tbl: BoundedTable<Item, 3, 1> = BoundedTable::new();
+    assert!(matches!(
+        tbl.upsert(Item(1, 1)),
+        Ok(UpsertOutcome::Inserted { .. })
+    ));
+    assert!(matches!(
+        tbl.upsert(Item(2, 1)),
+        Ok(UpsertOutcome::Inserted { .. })
+    ));
+    assert!(tbl.upsert(Item(3, 1)).is_err());
+    tbl.retain(|it| it.0 != 1);
+    assert_eq!(tbl.len(), 1);
+    assert!(matches!(
+        tbl.upsert(Item(3, 1)),
+        Ok(UpsertOutcome::Inserted { .. })
+    ));
+}
+
+#[test]
+#[should_panic(expected = "ArmedTimerGuard dropped without consume() or disarm_on_rollback()")]
+fn armed_timer_guard_silent_drop_trips_drop_bomb() {
+    use crate::timer::ArmedTimerGuard;
+    let _g = ArmedTimerGuard::arm_timer(500, 1u8, |_, _| true).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "LeaseSlot dropped while occupied")]
+fn lease_slot_occupied_drop_trips_drop_bomb() {
+    use crate::lease::LeaseSlot;
+    let _slot = LeaseSlot::occupied(99u16);
+}
+
+#[test]
+#[should_panic(expected = "LeaseSlot dropped while occupied")]
+fn window_lease_open_drop_trips_drop_bomb() {
+    use crate::lease::WindowLease;
+    let mut win: WindowLease<u8, u16> = WindowLease::idle();
+    win.open_until(
+        500,
+        1,
+        |_, _| true,
+        |g| {
+            let _ = g.consume();
+            Ok::<_, (_, ())>(77u16)
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "LeaseSlot dropped while occupied")]
+fn window_lease_pending_reap_drop_trips_drop_bomb() {
+    use crate::lease::WindowLease;
+    let mut win: WindowLease<u8, u16> = WindowLease::idle();
+    win.open_until(
+        500,
+        1,
+        |_, _| true,
+        |g| {
+            let _ = g.consume();
+            Ok::<_, (_, ())>(88u16)
+        },
+    )
+    .unwrap();
+    assert!(!win.close_if_due(500, 1, Err));
+    assert!(win.is_pending_reap());
+}
+
+#[test]
+#[should_panic(expected = "SleepLockToken dropped without explicit release()!")]
+fn adc_guard_silent_drop_trips_drop_bomb() {
+    use crate::scavenge::{ScavengeConfig, ScavengeSession};
+    use crate::sleep_lock::SleepLock;
+    let lock = SleepLock::new();
+    let mut s = ScavengeSession::new(&lock, ScavengeConfig::DEFAULT);
+    s.enter_ble_slot(3_000).unwrap();
+    let g = s.begin_ladder_adc().unwrap().unwrap();
+    assert!(!s.teardown(), "teardown must refuse while AdcGuard is live");
+    core::mem::forget(s);
+    drop(g);
+}
+
+#[test]
+#[should_panic(expected = "SleepLockToken dropped without explicit release()!")]
+fn divider_guard_silent_drop_trips_drop_bomb() {
+    use crate::scavenge::{ScavengeConfig, ScavengeSession};
+    use crate::sleep_lock::SleepLock;
+    let lock = SleepLock::new();
+    let mut s = ScavengeSession::new(&lock, ScavengeConfig::DEFAULT);
+    s.enter_ble_slot(3_000).unwrap();
+    let g = s.begin_switched_adc().unwrap().unwrap();
+    assert!(
+        !s.teardown(),
+        "teardown must refuse while DividerGuard is live"
+    );
+    core::mem::forget(s);
+    drop(g);
+}
+
+#[test]
+fn cooperative_sibling_sleep_guard_and_external_load_interleave_cleanly() {
+    use crate::scavenge::{BatterySkipReason, ScavengeConfig, ScavengeSession};
+    use crate::sleep_lock::SleepLock;
+
+    let lock = SleepLock::new();
+    let cfg = ScavengeConfig {
+        idle_deep_sleep_ticks: 1,
+        ..ScavengeConfig::DEFAULT
+    };
+    let mut s = ScavengeSession::new(&lock, cfg);
+
+    // Sibling cooperative task (e.g. BLE / SPI task) acquires a concurrent `SleepGuard` on `&lock`
+    // while `ScavengeSession` enters a wake cycle:
+    let sibling_guard = lock.acquire_no_light_sleep().unwrap();
+    assert!(s.enter_ble_slot(3_000).unwrap());
+    assert_eq!(lock.active_light_guards(), 2);
+
+    // `ScavengeSession` releases its own wake_lock cleanly even while sibling is still active,
+    // while `lock` continues blocking light/deep sleep until sibling drops!
+    assert!(s.return_to_light_sleep());
+    assert_eq!(lock.active_light_guards(), 1);
+    assert!(!lock.can_light_sleep());
+    assert!(s.tick_settled(3_000));
+    assert!(!s.try_enter_deep_sleep());
+
+    // Sibling finishes -> light/deep sleep unblocked; atomic `sync_external_load` arms OCV holdoff:
+    drop(sibling_guard);
+    assert!(lock.can_deep_sleep());
+    s.sync_external_load(false, 1);
+    assert!(s.enter_idle_timer(3_000).unwrap());
+    assert_eq!(
+        s.try_begin_battery_ocv().unwrap_err(),
+        BatterySkipReason::LoadDroopHoldoff
+    );
+    assert!(s.return_to_light_sleep());
+    assert!(s.tick_settled(3_000));
+    assert!(s.try_enter_deep_sleep());
+    assert!(s.teardown());
+}
+
+#[test]
+fn scavenge_overlapping_loads_and_cross_session_guard_fencing() {
+    use crate::scavenge::{AdcTask, BatterySkipReason, ScavengeConfig, ScavengeSession};
+    use crate::sleep_lock::SleepLock;
+
+    let lock = SleepLock::new();
+    let mut s1 = ScavengeSession::new(&lock, ScavengeConfig::DEFAULT);
+    let mut s2 = ScavengeSession::new(&lock, ScavengeConfig::DEFAULT);
+
+    // Overlapping panel + external load: neither can clear the other prematurely.
+    s1.sync_external_load(true, 1);
+    assert!(s1.external_load_active() && s1.heavy_load_active() && !s1.can_sample_ocv());
+    assert!(s1.begin_panel_start(3_000).unwrap());
+    assert!(s1.panel_load_active() && s1.external_load_active() && s1.heavy_load_active());
+
+    // External load ending while panel is still active must keep heavy_load_active & droop on!
+    s1.sync_external_load(false, 2);
+    assert!(s1.panel_load_active() && !s1.external_load_active() && s1.heavy_load_active());
+    assert_eq!(
+        s1.try_begin_battery_ocv().unwrap_err(),
+        BatterySkipReason::LoadDroopHoldoff
+    );
+
+    // Cross-session guard rejection with BOTH sessions simultaneously active in the SAME
+    // ADC task & generation — first on a SHARED `SleepLock`, then on DISTINCT `SleepLock`s!
+    assert!(s2.enter_ble_slot(3_000).unwrap());
+    let g1 = s1.begin_ladder_adc().unwrap().unwrap();
+    let g2 = s2.begin_ladder_adc().unwrap().unwrap();
+    assert!(!g1.overlap_rc_cal());
+    assert!(!s1.teardown() && !s2.teardown());
+    let g1 = s2.finish_ladder_adc(g1, 3_000).unwrap_err();
+    let g2 = s1.finish_ladder_adc(g2, 3_000).unwrap_err();
+    assert_eq!(s1.adc_task(), AdcTask::Ladder);
+    assert_eq!(s2.adc_task(), AdcTask::Ladder);
+    assert_eq!(lock.active_light_guards(), 4);
+    s1.finish_ladder_adc(g1, 3_000).unwrap();
+    s2.finish_ladder_adc(g2, 3_000).unwrap();
+
+    // Distinct `SleepLock`s (both allocate session_id == 1 and generation == 1!):
+    let lock_a = SleepLock::new();
+    let lock_b = SleepLock::new();
+    let mut sa = ScavengeSession::new(&lock_a, ScavengeConfig::DEFAULT);
+    let mut sb = ScavengeSession::new(&lock_b, ScavengeConfig::DEFAULT);
+    assert!(sa.enter_ble_slot(3_000).unwrap());
+    assert!(sb.enter_ble_slot(3_000).unwrap());
+    let da = sa.begin_switched_adc().unwrap().unwrap();
+    let db = sb.begin_switched_adc().unwrap().unwrap();
+    let da = sb.finish_switched_adc(da).unwrap_err();
+    let db = sa.finish_switched_adc(db).unwrap_err();
+    assert!(sa.divider_enabled() && sb.divider_enabled());
+    assert!(!sa.teardown() && !sb.teardown());
+    assert_eq!(lock_a.active_light_guards(), 2);
+    assert_eq!(lock_b.active_light_guards(), 2);
+    sa.finish_switched_adc(da).unwrap();
+    sb.finish_switched_adc(db).unwrap();
+    assert!(sa.teardown() && sb.teardown());
+
+    let d1 = s1.begin_switched_adc().unwrap().unwrap();
+    let d2 = s2.begin_switched_adc().unwrap().unwrap();
+    let d1 = s2.finish_switched_adc(d1).unwrap_err();
+    let d2 = s1.finish_switched_adc(d2).unwrap_err();
+    assert!(s1.divider_enabled() && s2.divider_enabled());
+    s1.finish_switched_adc(d1).unwrap();
+    s2.finish_switched_adc(d2).unwrap();
+
+    // Reverse overlap: external load starts before panel ends; panel ending keeps heavy load on!
+    s1.sync_external_load(true, 3);
+    assert!(s1.end_panel_load());
+    assert!(!s1.panel_load_active() && s1.external_load_active() && s1.heavy_load_active());
+    assert!(s1.return_to_light_sleep());
+    // External load alone blocks idle accumulation and deep sleep!
+    assert!(s1.tick_settled(3_000));
+    assert_eq!(s1.idle_ticks(), 0);
+    assert!(!s1.try_enter_deep_sleep());
+    s1.sync_external_load(false, 4);
+    assert!(!s1.heavy_load_active());
+    assert_eq!(s1.droop_holdoff_ticks(), 1);
+    assert!(s1.teardown() && s2.teardown());
+}
+
+#[test]
+fn packed_struct_size_budgets() {
+    use crate::battery::BatterySamplerPolicy;
+    use crate::cadence::RadioCadence;
+    use crate::clocks::BleCompanionController;
+    use crate::pins::PinReservationSet;
+    use crate::scavenge::ScavengeSession;
+    use crate::sleep_lock::ActiveWindowTracker;
+    use crate::sleep_plan::SleepPinPlan;
+    use crate::storage::{BootLog, PersistentConfigStore};
+    use crate::table::BoundedSet;
+    use crate::wake_hooks::{HookList, WakePlan, WakeScheduler};
+    use core::mem::size_of;
+
+    assert_eq!(size_of::<ActiveWindowTracker>(), 32);
+    assert_eq!(size_of::<BatterySamplerPolicy>(), 48);
+    assert_eq!(size_of::<RadioCadence>(), 24);
+    assert_eq!(size_of::<BleCompanionController>(), 16);
+    assert_eq!(size_of::<PinReservationSet<16>>(), 36);
+    assert_eq!(size_of::<SleepPinPlan>(), 72);
+    assert_eq!(size_of::<HookList<3>>(), 6);
+    assert_eq!(size_of::<WakePlan<3>>(), 20);
+    assert_eq!(size_of::<WakeScheduler<3>>(), 160);
+    assert_eq!(size_of::<BoundedSet<u16, 4>>(), 18);
+    assert!(size_of::<BootLog>() <= 16);
+    assert!(size_of::<PersistentConfigStore>() <= 24);
+    assert!(size_of::<ScavengeSession<'_>>() <= 320);
 }
