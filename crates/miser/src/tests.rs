@@ -1421,6 +1421,36 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     // RtcStorable roundtrip preserves learned ppm_trim and frequency reference across deep sleep.
     slot.stash(&mut bank, &anchor_trim).unwrap();
     assert_eq!(slot.restore(&bank).unwrap(), anchor_trim);
+    // Canonical RtcStorable decode rejects non-zero unused words and out-of-range ppm_trim.
+    {
+        use crate::retention::{RetentionError, RtcStorable};
+        let mut words = [0u32; 16];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = sched.payload_word(i);
+        }
+        // 1. ppm_trim_present == 0 but ppm_trim word != 0 -> InvalidPayload.
+        let mut bad_trim = words;
+        bad_trim[11] = 10;
+        assert_eq!(
+            RetainedSlotSchedule::decode_from_words(|i| bad_trim[i]),
+            Err(RetentionError::InvalidPayload)
+        );
+        // 2. FreqRefState::None (tag 0) with non-zero ref_local_ms -> InvalidPayload.
+        let mut bad_ref = words;
+        bad_ref[12] = 42;
+        assert_eq!(
+            RetainedSlotSchedule::decode_from_words(|i| bad_ref[i]),
+            Err(RetentionError::InvalidPayload)
+        );
+        // 3. Out-of-range ppm_trim (> CalibratedRc::max_ppm() = 5_000) -> InvalidPayload.
+        let mut bad_range = words;
+        bad_range[9] |= 1 << 18;
+        bad_range[11] = 5_001;
+        assert_eq!(
+            RetainedSlotSchedule::decode_from_words(|i| bad_range[i]),
+            Err(RetentionError::InvalidPayload)
+        );
+    }
 
     // Frequency-trim learning from consecutive higher-tier peer chirps (Xtal32k -> CalibratedRc):
     // local clock runs -4_800 ppm slow: 20 true slots (20_000 ms) read as 19_904 ms locally (-96 ms).
