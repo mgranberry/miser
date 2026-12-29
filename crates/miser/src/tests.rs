@@ -2150,7 +2150,68 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
     healthy_rng.fill_bytes(&mut buf).unwrap();
     assert_eq!(buf, [1, 2, 3, 4]);
 
+    // A failed startup re-run (InsufficientStartupSamples) MUST revoke startup_passed.
+    assert_eq!(
+        healthy_rng.run_startup_test_samples(1023),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::InsufficientStartupSamples
+        ))
+    );
+    assert!(!healthy_rng.is_startup_passed());
+    let mut post_short_rerun = [0xCCu8; 4];
+    assert_eq!(
+        healthy_rng.fill_bytes(&mut post_short_rerun),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::StartupTestNotRun
+        ))
+    );
+    assert_eq!(post_short_rerun, [0, 0, 0, 0]);
+
+    // A mid-run hardware Source error during startup re-run MUST also revoke startup_passed.
+    struct FailOnSecondStartup {
+        draws: usize,
+        fail_after: usize,
+    }
+    impl RawEntropySource for FailOnSecondStartup {
+        type Error = &'static str;
+        fn fill_raw_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+            self.draws += 1;
+            if self.draws > self.fail_after {
+                dest.fill(0xFE);
+                return Err("trng-rerun-err");
+            }
+            for (i, b) in dest.iter_mut().enumerate() {
+                *b = ((self.draws + i) & 0xFF) as u8;
+            }
+            Ok(())
+        }
+    }
+    let mut rerun_err_rng = HealthCheckedEntropy::new(
+        FailOnSecondStartup {
+            draws: 0,
+            fail_after: 32, // 32 * 32B = 1024B passes first startup, fails on re-run
+        },
+        HealthTestConfig::NIST_NON_BINARY_DEFAULT,
+    );
+    rerun_err_rng.run_startup_test().unwrap();
+    assert!(rerun_err_rng.is_startup_passed());
+    assert_eq!(
+        rerun_err_rng.run_startup_test(),
+        Err(EntropyError::Source("trng-rerun-err"))
+    );
+    assert!(!rerun_err_rng.is_startup_passed());
+    let mut post_err_rerun = [0xDDu8; 4];
+    assert_eq!(
+        rerun_err_rng.fill_bytes(&mut post_err_rerun),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::StartupTestNotRun
+        ))
+    );
+    assert_eq!(post_err_rerun, [0, 0, 0, 0]);
+
     // reset_health() must require a fresh startup test before fill_bytes() succeeds again.
+    healthy_rng.run_startup_test().unwrap();
+    assert!(healthy_rng.is_startup_passed());
     healthy_rng.reset_health();
     assert!(!healthy_rng.is_startup_passed());
     let mut post_reset = [0xBBu8; 4];

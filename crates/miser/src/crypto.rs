@@ -374,6 +374,10 @@ impl<R: RawEntropySource> HealthCheckedEntropy<R> {
     /// Execute a startup health test over `sample_count` raw samples in bounded
     /// 32-byte stack chunks.
     ///
+    /// Clears `startup_passed` on entry so any failed re-run (including
+    /// `InsufficientStartupSamples` or a mid-run hardware/health fault) revokes
+    /// operational entropy output until a subsequent startup test succeeds.
+    ///
     /// Fails closed with [`EntropyHealthError::InsufficientStartupSamples`] if
     /// `sample_count < max(MIN_STARTUP_SAMPLES (1024), config.apt_window())` so
     /// startup screening can never bypass the NIST SP 800-90B §4.3 floor.
@@ -382,14 +386,24 @@ impl<R: RawEntropySource> HealthCheckedEntropy<R> {
         sample_count: u16,
     ) -> Result<(), EntropyError<R::Error>> {
         let min_samples = MIN_STARTUP_SAMPLES.max(self.monitor.config().apt_window());
-        self.run_startup_test_with_floor(sample_count, min_samples)
+        self.run_startup_test_inner(sample_count, min_samples)
     }
 
+    #[cfg(kani)]
     pub(crate) fn run_startup_test_with_floor(
+        &mut self,
+        sample_count: u16,
+        min_samples: u16,
+    ) -> Result<(), EntropyError<R::Error>> {
+        self.run_startup_test_inner(sample_count, min_samples)
+    }
+
+    fn run_startup_test_inner(
         &mut self,
         mut sample_count: u16,
         min_samples: u16,
     ) -> Result<(), EntropyError<R::Error>> {
+        self.startup_passed = false;
         if sample_count < min_samples {
             return Err(EntropyError::HealthFault(
                 EntropyHealthError::InsufficientStartupSamples,
