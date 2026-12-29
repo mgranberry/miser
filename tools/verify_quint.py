@@ -282,6 +282,9 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      phaseSource' = phaseSource,\n"
         "      schedState' = SchedExpired,\n"
         "      pulls' = pulls,\n"
+        "      lockedSyncs' = lockedSyncs,\n"
+        "      lastAnchorTsMs' = 0,\n"
+        "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = 0,\n"
         "      lastCenter' = 0,\n"
         "      lastCloseRx' = 0,\n"
@@ -292,6 +295,9 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "      phaseSource' = phaseSource,\n"
         "      schedState' = SchedLocked,\n"
         "      pulls' = pulls,\n"
+        "      lockedSyncs' = lockedSyncs,\n"
+        "      lastAnchorTsMs' = 0,\n"
+        "      lastPeerOffsetMs' = 0,\n"
         "      lastOpenRx' = 0,\n"
         "      lastCenter' = 0,\n"
         "      lastCloseRx' = 0,\n"
@@ -307,11 +313,13 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         False,
         "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
         "    val peerSlot = now + offsetMs\n"
-        "    val rawErr = signedPhaseErr(peerSlot, phaseMs)\n"
+        "    val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)\n"
+        "    val rawErr = peerSlot - predicted\n"
         "    val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)",
         "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
         "    val peerSlot = now + offsetMs\n"
-        "    val rawErr = signedPhaseErr(peerSlot, phaseMs)\n"
+        "    val predicted = nearestTrimmedSlot(phaseMs, peerSlot, ppmTrim, ppmTrimSet, localTier)\n"
+        "    val rawErr = peerSlot - predicted\n"
         "    val step = rawErr",
     ),
     (
@@ -319,14 +327,20 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "clock_tier_rendezvous",
         "fairRecovery",
         True,
-        "    phaseSource' = SrcAuthoritative,\n"
-        "    schedState' = SchedLocked,\n"
-        "    pulls' = pulls,\n"
-        "    lastOpenRx' = now - JITTER_FLOOR_MS,",
-        "    phaseSource' = SrcAuthoritative,\n"
-        "    schedState' = schedState,\n"
-        "    pulls' = pulls,\n"
-        "    lastOpenRx' = now - JITTER_FLOOR_MS,",
+        "      phaseSource' = SrcAuthoritative,\n"
+        "      schedState' = SchedLocked,\n"
+        "      pulls' = pulls,\n"
+        "      lockedSyncs' = if (schedState == SchedLocked) lockedSyncs + 1 else lockedSyncs,\n"
+        "      lastAnchorTsMs' = anchorTs,\n"
+        "      lastPeerOffsetMs' = 0,\n"
+        "      lastOpenRx' = now - JITTER_FLOOR_MS,",
+        "      phaseSource' = SrcAuthoritative,\n"
+        "      schedState' = schedState,\n"
+        "      pulls' = pulls,\n"
+        "      lockedSyncs' = if (schedState == SchedLocked) lockedSyncs + 1 else lockedSyncs,\n"
+        "      lastAnchorTsMs' = anchorTs,\n"
+        "      lastPeerOffsetMs' = 0,\n"
+        "      lastOpenRx' = now - JITTER_FLOOR_MS,",
     ),
 )
 

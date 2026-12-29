@@ -401,12 +401,13 @@ fn proof_hyp11_multi_miss_slot_advance() {
     use crate::handoff::Clock;
     use crate::math::PPM_SCALE;
     use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, ScheduleExpired};
+    use core::num::NonZeroU32;
 
     let tier_raw: u8 = kani::any::<u8>() & 0x03;
     let Some(clock_tier) = ClockQualityTier::from_raw(tier_raw) else {
         panic!("0..=3 must decode ClockQualityTier");
     };
-    let period_ms: u32 = 16;
+    let period_ms = NonZeroU32::new(16).unwrap();
     let phase_ms: u8 = kani::any::<u8>() & 0x3F;
     let last_sync_ms: u8 = kani::any::<u8>() & 0x3F;
     let now_ms: u8 = kani::any::<u8>() & 0x7F;
@@ -418,23 +419,6 @@ fn proof_hyp11_multi_miss_slot_advance() {
     let peer_ppm: u32 = 70_000;
     let sum_ppm: u64 = u64::from(local_ppm + peer_ppm);
     let scale: u64 = u64::from(PPM_SCALE);
-
-    // Zero-period schedule MUST fail closed with InvalidSchedule.
-    let zero_period = RetainedSlotSchedule::new(
-        7,
-        u64::from(phase_ms),
-        0,
-        u64::from(last_sync_ms),
-        local_ppm,
-        peer_ppm,
-        u32::from(jitter_ms),
-        ClockQualityTier::CalibratedRc,
-        PhaseSource::AuthoritativeAnchor,
-    );
-    assert!(
-        zero_period.advance_missed_slots(u64::from(now_ms), u64::from(max_guard_ms))
-            == Err(ScheduleExpired::InvalidSchedule)
-    );
 
     let sched = RetainedSlotSchedule::new(
         7,
@@ -473,16 +457,15 @@ fn proof_hyp11_multi_miss_slot_advance() {
             assert!(win.guard_ms >= base_floor);
             assert!(win.guard_ms <= u64::from(max_guard_ms));
             assert!(win.close_rx_at_ms - win.open_rx_at_ms == 2 * win.guard_ms);
+            assert!(sched.next_slot_ms(win.slots_advanced) == Some(win.expected_center_ms));
             assert!(
                 win.expected_center_ms
-                    == u64::from(phase_ms) + win.slots_advanced * u64::from(period_ms)
+                    == u64::from(phase_ms) + win.slots_advanced * u64::from(period_ms.get())
             );
             // Independent divider-free minimality oracle: `k - 1` MUST NOT be usable.
-            // `prev_center < now + base_floor + ceil(prev_e * S / M)` iff
-            // `prev_center < now + base_floor` OR `prev_e * S > (prev_center - now - base_floor) * M`.
             if win.slots_advanced > 0 {
                 let prev_center =
-                    u64::from(phase_ms) + (win.slots_advanced - 1) * u64::from(period_ms);
+                    u64::from(phase_ms) + (win.slots_advanced - 1) * u64::from(period_ms.get());
                 let prev_e = prev_center.saturating_sub(u64::from(last_sync_ms));
                 let floor_edge = u64::from(now_ms) + base_floor;
                 let prev_unusable = prev_center < floor_edge
@@ -501,7 +484,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
             // Independent divider-free completeness oracle: NO candidate slot `probe_k` in `0..=15`
             // can be both usable (`probe_center >= now + guard`) AND within `max_guard_ms`.
             let probe_k: u64 = u64::from(kani::any::<u8>() & 0x0F);
-            let probe_center = u64::from(phase_ms) + probe_k * u64::from(period_ms);
+            let probe_center = u64::from(phase_ms) + probe_k * u64::from(period_ms.get());
             let probe_e = probe_center.saturating_sub(u64::from(last_sync_ms));
             let floor_edge = u64::from(now_ms) + base_floor;
             let probe_usable = probe_center >= floor_edge
@@ -523,7 +506,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
     );
     kani::cover!(
         res == Err(ScheduleExpired::InvalidSchedule),
-        "fail-closed on Unknown tier or zero period"
+        "fail-closed on Unknown tier"
     );
 }
 
@@ -535,13 +518,14 @@ fn proof_hyp11_multi_miss_slot_advance() {
 fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, ScheduleExpired};
+    use core::num::NonZeroU32;
 
     // 1. Full u64 timestamp-overflow fail-closed check near u64::MAX (zero panics).
     let delta: u8 = kani::any();
     let near_max = RetainedSlotSchedule::new(
         7,
         u64::MAX - u64::from(delta),
-        100,
+        NonZeroU32::new(100).unwrap(),
         0,
         70_000,
         70_000,
@@ -558,7 +542,7 @@ fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
     let s_eq = RetainedSlotSchedule::new(
         1,
         100,
-        50,
+        NonZeroU32::new(50).unwrap(),
         100,
         500_000,
         500_000,
@@ -570,17 +554,27 @@ fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
         panic!("sum_ppm == PPM_SCALE at exact sync with 0 jitter must succeed");
     };
     assert!(w_eq.open_rx_at_ms == 100 && w_eq.guard_ms == 0);
+    assert!(s_eq.next_slot_ms(w_eq.slots_advanced) == Some(w_eq.expected_center_ms));
     assert!(s_eq.advance_missed_slots(101, 100) == Err(ScheduleExpired::GuardBudgetExceeded));
 
     let mut s_gt = s_eq;
-    s_gt.local_ppm = 600_000;
-    s_gt.peer_ppm = 600_000;
+    s_gt.set_drift_bounds(600_000, 600_000, 0);
     let Ok(w_gt) = s_gt.advance_missed_slots(100, 10) else {
         panic!("sum_ppm > PPM_SCALE at exact phase == last_sync with 0 jitter must succeed");
     };
     assert!(w_gt.open_rx_at_ms == 100 && w_gt.guard_ms == 0);
-    let mut s_gt_misaligned = s_gt;
-    s_gt_misaligned.phase_ms = 101;
+    assert!(s_gt.next_slot_ms(w_gt.slots_advanced) == Some(w_gt.expected_center_ms));
+    let s_gt_misaligned = RetainedSlotSchedule::new(
+        1,
+        101,
+        NonZeroU32::new(50).unwrap(),
+        100,
+        600_000,
+        600_000,
+        0,
+        ClockQualityTier::UncalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
     assert!(
         s_gt_misaligned.advance_missed_slots(100, 100) == Err(ScheduleExpired::GuardBudgetExceeded)
     );
@@ -589,13 +583,15 @@ fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
 }
 
 /// Proof #37 (HYP-11): `ClockQualityTier` dominance and `resync_from_peer_sample` lower-tier
-/// non-mutation, bounded `PeerCoasting`, and clamped residual-drift retention.
+/// non-mutation, invalid/stale timestamp non-mutation, bounded `PeerCoasting`, and clamped
+/// residual-drift retention.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::solver(kissat)]
 fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhasePullOutcome, PhaseSource, RetainedSlotSchedule};
+    use core::num::NonZeroU32;
 
     assert!(ClockQualityTier::Xtal32k.dominates(ClockQualityTier::CalibratedRc));
     assert!(ClockQualityTier::CalibratedRc.dominates(ClockQualityTier::UncalibratedRc));
@@ -616,7 +612,8 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
         panic!("0..=3 must decode peer tier");
     };
 
-    let period_ms: u32 = 1_000;
+    let period_ms = NonZeroU32::new(1_000).unwrap();
+    let peer_id = NonZeroU32::new(1).unwrap();
     let phase_ms: u16 = kani::any::<u16>() & 0x0FFF;
     let last_sync_ms: u16 = kani::any::<u16>() & 0x0FFF;
     let rx_done_ms: u16 = kani::any::<u16>() & 0x0FFF;
@@ -638,6 +635,7 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
 
     let mut pull_sched = sched;
     let pull_out = pull_sched.resync_from_peer_sample(
+        peer_id,
         u64::from(rx_done_ms),
         u32::from(toa_ms),
         u32::from(subslot_ms),
@@ -645,8 +643,15 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
         u32::from(max_step_ms),
     );
 
+    let total_off = u64::from(toa_ms) + u64::from(subslot_ms);
     if !clock_tier.is_known() || !peer_tier.is_known() || peer_tier < clock_tier {
         assert!(pull_out == PhasePullOutcome::IgnoredLowerTier);
+        assert!(pull_sched == sched);
+    } else if u64::from(rx_done_ms) < total_off {
+        assert!(pull_out == PhasePullOutcome::InvalidTimestamp);
+        assert!(pull_sched == sched);
+    } else if u64::from(rx_done_ms) - total_off < u64::from(last_sync_ms) {
+        assert!(pull_out == PhasePullOutcome::StaleTimestamp);
         assert!(pull_sched == sched);
     } else {
         let PhasePullOutcome::Applied {
@@ -655,11 +660,11 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
             source,
         } = pull_out
         else {
-            panic!("eligible peer tier must apply pull");
+            panic!("eligible fresh peer tier must apply pull");
         };
         assert!(source == PhaseSource::PeerCoasting);
-        assert!(pull_sched.phase_source == PhaseSource::PeerCoasting);
-        assert!(pull_sched.last_sync_ms == sched.last_sync_ms);
+        assert!(pull_sched.phase_source() == PhaseSource::PeerCoasting);
+        assert!(pull_sched.last_sync_ms() == sched.last_sync_ms());
         assert!(applied_step_ms >= -i64::from(max_step_ms));
         assert!(applied_step_ms <= i64::from(max_step_ms));
         assert!(pull_sched.residual_phase_err_ms() == residual_error_ms);
@@ -669,12 +674,20 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
         // Guard calculation MUST never shrink below `jitter_floor_ms + residual_error_ms`.
         let elapsed_sample: u16 = kani::any::<u16>() & 0x0FFF;
         let g = pull_sched.guard_ms_at(u64::from(elapsed_sample));
-        assert!(g >= u64::from(pull_sched.jitter_floor_ms) + u64::from(residual_error_ms));
+        assert!(g >= u64::from(pull_sched.jitter_floor_ms()) + u64::from(residual_error_ms));
     }
 
     kani::cover!(
         pull_out == PhasePullOutcome::IgnoredLowerTier && clock_tier == ClockQualityTier::Xtal32k,
         "Xtal32k ignores lower-tier peer pull"
+    );
+    kani::cover!(
+        pull_out == PhasePullOutcome::InvalidTimestamp,
+        "underflowing peer timestamp rejected without mutation"
+    );
+    kani::cover!(
+        pull_out == PhasePullOutcome::StaleTimestamp,
+        "stale peer timestamp rejected without mutation"
     );
     kani::cover!(
         matches!(pull_out, PhasePullOutcome::Applied { .. }) && peer_tier.dominates(clock_tier),
@@ -697,13 +710,15 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
 }
 
 /// Proof #39 (HYP-11): `RetainedSlotSchedule` 16-word `RtcStorable` v2 roundtrip preserves
-/// `residual_phase_err_ms`, `ppm_trim`, and `FreqRefState` across deep-sleep stash/restore.
+/// `residual_phase_err_ms`, `ppm_trim`, `FreqRefState`, and `set_clock_tier` clamping across
+/// deep-sleep stash/restore.
 #[kani::proof]
-#[kani::unwind(20)]
+#[kani::unwind(22)]
 #[kani::solver(kissat)]
 fn proof_hyp11_slot_schedule_rtc_roundtrip() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, RTC_SLOT_SCHEDULE_RETENTION_WORDS};
+    use core::num::NonZeroU32;
 
     let tier_raw: u8 = kani::any::<u8>() & 0x03;
     let Some(clock_tier) = ClockQualityTier::from_raw(tier_raw) else {
@@ -712,20 +727,25 @@ fn proof_hyp11_slot_schedule_rtc_roundtrip() {
     let mut sched = RetainedSlotSchedule::new(
         kani::any(),
         u64::from(kani::any::<u16>()),
+        NonZeroU32::new(1_000).unwrap(),
         1_000,
-        u64::from(kani::any::<u16>()),
         clock_tier.default_ppm(),
         5_000,
         5,
         clock_tier,
         PhaseSource::AuthoritativeAnchor,
     );
+    let peer_id = NonZeroU32::new(7).unwrap();
     let mode: u8 = kani::any::<u8>() & 0x03;
     if mode == 1 {
-        let _ = sched.observe_anchor_sync(10_000, 10_000);
-        let _ = sched.observe_anchor_sync(11_005, 11_000);
+        let _ = sched.observe_anchor_sync(10_000, 10_000, 10_000);
+        let _ = sched.observe_anchor_sync(11_005, 11_000, 11_005);
     } else if mode == 2 {
-        let _ = sched.resync_from_peer_sample(4_062, 0, 0, ClockQualityTier::Xtal32k, 15);
+        let _ = sched.resync_from_peer_sample(peer_id, 4_062, 0, 0, ClockQualityTier::Xtal32k, 15);
+    } else if mode == 3 {
+        let _ = sched.observe_anchor_sync(10_000, 10_000, 10_000);
+        let _ = sched.observe_anchor_sync(11_005, 11_000, 11_005);
+        sched.set_clock_tier(ClockQualityTier::Xtal32k, 50);
     }
 
     let mut bank = [0u32; RTC_SLOT_SCHEDULE_RETENTION_WORDS];
@@ -748,6 +768,10 @@ fn proof_hyp11_slot_schedule_rtc_roundtrip() {
         mode == 2 && sched.residual_phase_err_ms() > 0,
         "clamped-residual schedule RTC roundtrip"
     );
+    kani::cover!(
+        mode == 3 && sched.ppm_trim() <= 50,
+        "reconfigured clock tier clamps ppm_trim and roundtrips"
+    );
 }
 
 /// Proof #40 (HYP-11): Clamped peer-pull residual retention in `advance_missed_slots` never
@@ -758,11 +782,12 @@ fn proof_hyp11_slot_schedule_rtc_roundtrip() {
 fn proof_hyp11_clamped_residual_guard_retention() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhasePullOutcome, PhaseSource, RetainedSlotSchedule, ScheduleExpired};
+    use core::num::NonZeroU32;
 
     let mut sched = RetainedSlotSchedule::new(
         1,
         1_000,
-        1_000,
+        NonZeroU32::new(1_000).unwrap(),
         1_000,
         5_000,
         5_000,
@@ -770,9 +795,11 @@ fn proof_hyp11_clamped_residual_guard_retention() {
         ClockQualityTier::CalibratedRc,
         PhaseSource::AuthoritativeAnchor,
     );
+    let peer_id = NonZeroU32::new(1).unwrap();
     let offset: u8 = kani::any();
     let max_step: u8 = kani::any::<u8>() & 0x1F;
     let out = sched.resync_from_peer_sample(
+        peer_id,
         4_000 + u64::from(offset),
         0,
         0,
@@ -792,6 +819,7 @@ fn proof_hyp11_clamped_residual_guard_retention() {
         Ok(win) => {
             assert!(win.guard_ms >= 5 + u64::from(residual_error_ms));
             assert!(win.guard_ms <= u64::from(cap));
+            assert!(sched.next_slot_ms(win.slots_advanced) == Some(win.expected_center_ms));
         }
         Err(ScheduleExpired::GuardBudgetExceeded) => {}
         Err(_) => panic!("unexpected expiry error on valid clamped schedule"),
@@ -807,19 +835,22 @@ fn proof_hyp11_clamped_residual_guard_retention() {
     );
 }
 
-/// Proof #41 (HYP-11): Bounded integer `ppm_trim` learning (`±clock_tier.max_ppm()`) from
-/// `observe_anchor_sync` and monotonic `next_slot_ms` application for `CalibratedRc`.
+/// Proof #41 (HYP-11): Exact signed integer `ppm_trim` learning (`±clock_tier.max_ppm()`) from
+/// `observe_anchor_sync` verified against an independent divider-free multiplication oracle,
+/// plus monotonic `next_slot_ms` application for `CalibratedRc`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(22)]
 #[kani::solver(kissat)]
 fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     use crate::clocks::ClockQualityTier;
+    use crate::math::PPM_SCALE;
     use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+    use core::num::NonZeroU32;
 
     let mut sched = RetainedSlotSchedule::new(
         1,
         10_000,
-        1_000,
+        NonZeroU32::new(1_000).unwrap(),
         10_000,
         5_000,
         50,
@@ -829,14 +860,40 @@ fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     );
     let max_ppm = ClockQualityTier::CalibratedRc.max_ppm() as i32;
 
-    let dt_anchor: u16 = 1_000 + (kani::any::<u16>() & 0x07FF);
-    let dt_local: u16 = 1_000 + (kani::any::<u16>() & 0x07FF);
-    let trim0 = sched.observe_anchor_sync(10_000, 10_000);
+    let dt_anchor: u16 = 1_000 + u16::from(kani::any::<u8>() & 0x3F);
+    let dt_local: u16 = 1_000 + u16::from(kani::any::<u8>() & 0x3F);
+    let Ok(trim0) = sched.observe_anchor_sync(10_000, 10_000, 10_000) else {
+        panic!("first anchor sync must succeed");
+    };
     assert!(trim0 == 0 && sched.residual_phase_err_ms() == 0);
-    let learned =
-        sched.observe_anchor_sync(10_000 + u64::from(dt_local), 10_000 + u64::from(dt_anchor));
+    let Ok(learned) = sched.observe_anchor_sync(
+        10_000 + u64::from(dt_local),
+        10_000 + u64::from(dt_anchor),
+        10_000 + u64::from(dt_local),
+    ) else {
+        panic!("second monotonic anchor sync must succeed");
+    };
     assert!(learned >= -max_ppm && learned <= max_ppm);
     assert!(sched.ppm_trim() == learned);
+
+    // Independent divider-free signed exact oracle (kills sign-reversed & off-by-one estimators).
+    let diff_abs = u64::from(dt_local.abs_diff(dt_anchor));
+    let dt_a = u64::from(dt_anchor);
+    let pos = dt_local >= dt_anchor;
+    let scaled_diff = diff_abs * u64::from(PPM_SCALE);
+    let cap_prod = dt_a * u64::from(max_ppm as u32);
+    if diff_abs == 0 {
+        assert!(learned == 0);
+    } else if scaled_diff >= cap_prod {
+        assert!(learned == if pos { max_ppm } else { -max_ppm });
+    } else {
+        let mag = u64::from(learned.unsigned_abs());
+        if learned != 0 {
+            assert!((learned > 0) == pos);
+        }
+        assert!(mag * dt_a <= scaled_diff);
+        assert!((mag + 1) * dt_a > scaled_diff);
+    }
 
     let slots: u8 = kani::any::<u8>() & 0x3F;
     let Some(s0) = sched.next_slot_ms(u64::from(slots)) else {
@@ -847,27 +904,36 @@ fn proof_hyp11_anchor_ppm_trim_and_next_slot() {
     };
     assert!(s1 > s0);
 
-    kani::cover!(learned > 0, "anchor sync learns positive ppm_trim");
-    kani::cover!(learned < 0, "anchor sync learns negative ppm_trim");
+    kani::cover!(
+        learned > 0 && learned < max_ppm,
+        "anchor sync learns interior positive ppm_trim"
+    );
+    kani::cover!(
+        learned < 0 && learned > -max_ppm,
+        "anchor sync learns interior negative ppm_trim"
+    );
     kani::cover!(
         learned == max_ppm || learned == -max_ppm,
         "extreme anchor skew clamps strictly to ±max_ppm"
     );
 }
 
-/// Proof #42 (HYP-11): Consecutive higher-tier peer chirps learn bounded `ppm_trim`
-/// (`±clock_tier.max_ppm()`), while equal-tier peers never mutate `ppm_trim`.
+/// Proof #42 (HYP-11): Consecutive higher-tier peer chirps learn exact signed `ppm_trim`
+/// (`±clock_tier.max_ppm()`) without double-counting, while multi-sample equal-tier peers
+/// never train or overwrite `ppm_trim`.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(22)]
 #[kani::solver(kissat)]
 fn proof_hyp11_peer_chirp_ppm_trim_bounds() {
     use crate::clocks::ClockQualityTier;
-    use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+    use crate::math::PPM_SCALE;
+    use crate::rtc_margin::{apply_ppm_trim_ms, PhaseSource, RetainedSlotSchedule};
+    use core::num::NonZeroU32;
 
     let mut sched = RetainedSlotSchedule::new(
         1,
         10_000,
-        1_000,
+        NonZeroU32::new(1_000).unwrap(),
         10_000,
         5_000,
         50,
@@ -875,18 +941,32 @@ fn proof_hyp11_peer_chirp_ppm_trim_bounds() {
         ClockQualityTier::CalibratedRc,
         PhaseSource::AuthoritativeAnchor,
     );
+    let peer_eq = NonZeroU32::new(1).unwrap();
+    let peer_hi = NonZeroU32::new(2).unwrap();
     let max_ppm = ClockQualityTier::CalibratedRc.max_ppm() as i32;
 
-    // Equal-tier peer sample must never train ppm_trim.
-    let _ = sched.resync_from_peer_sample(15_020, 0, 0, ClockQualityTier::CalibratedRc, 15);
+    // Multi-sample equal-tier peer chirps (2 consecutive samples) must never train ppm_trim.
+    let _ =
+        sched.resync_from_peer_sample(peer_eq, 12_004, 0, 0, ClockQualityTier::CalibratedRc, 15);
+    let _ =
+        sched.resync_from_peer_sample(peer_eq, 14_008, 0, 0, ClockQualityTier::CalibratedRc, 15);
     assert!(sched.ppm_trim() == 0);
 
-    // Consecutive strictly higher-tier peer chirps learn bounded ppm_trim.
-    let chirp_dt: u16 = 1_000 + (kani::any::<u16>() & 0x07FF);
-    let _ = sched.resync_from_peer_sample(20_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+    // Consecutive strictly higher-tier peer chirps from the same peer learn exact signed ppm_trim.
+    // `skew` in `-10..=+10` ms over 1 nominal period (1_000 ms): `chirp_dt` in `990..=1_010` ms.
+    let skew_u8: u8 = kani::any::<u8>() & 0x0F;
+    kani::assume(skew_u8 <= 10);
+    let positive: bool = kani::any();
+    let chirp_dt: u64 = if positive {
+        1_000 + u64::from(skew_u8)
+    } else {
+        1_000 - u64::from(skew_u8)
+    };
+    let _ = sched.resync_from_peer_sample(peer_hi, 20_000, 0, 0, ClockQualityTier::Xtal32k, 15);
     assert!(sched.ppm_trim() == 0);
     let _ = sched.resync_from_peer_sample(
-        20_000 + u64::from(chirp_dt),
+        peer_hi,
+        20_000 + chirp_dt,
         0,
         0,
         ClockQualityTier::Xtal32k,
@@ -895,12 +975,148 @@ fn proof_hyp11_peer_chirp_ppm_trim_bounds() {
     let learned = sched.ppm_trim();
     assert!(learned >= -max_ppm && learned <= max_ppm);
 
+    // Independent exact signed oracle for 1-period skew (`dt_true = 1_000`, `err_abs = skew_u8`).
+    let want_mag = (u64::from(skew_u8) * u64::from(PPM_SCALE) / 1_000).min(max_ppm as u64) as i32;
+    let want_ppm = if skew_u8 == 0 {
+        0
+    } else if positive {
+        want_mag
+    } else {
+        -want_mag
+    };
+    assert!(learned == want_ppm);
+
+    // Prediction check: next slot matches `phase_ms + apply_ppm_trim_ms(1_000, learned)` (no double-count).
+    let Some(expected_next) =
+        apply_ppm_trim_ms(1_000, learned).and_then(|adv| sched.phase_ms().checked_add(adv))
+    else {
+        panic!("trimmed prediction must not overflow");
+    };
+    assert!(sched.next_slot_ms(1) == Some(expected_next));
+
     kani::cover!(
-        learned > 0,
-        "higher-tier peer chirps learn positive ppm_trim"
+        learned > 0 && learned < max_ppm,
+        "higher-tier peer chirps learn exact interior positive ppm_trim"
     );
     kani::cover!(
-        learned < 0,
-        "higher-tier peer chirps learn negative ppm_trim"
+        learned < 0 && learned > -max_ppm,
+        "higher-tier peer chirps learn exact interior negative ppm_trim"
     );
+}
+
+/// Proof #43 (HYP-11): Multi-sample equal-tier peer chirps preserve a populated `ppm_trim`
+/// and compute phase innovations against the active trimmed lattice.
+#[kani::proof]
+#[kani::unwind(22)]
+#[kani::solver(kissat)]
+fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
+    use crate::clocks::ClockQualityTier;
+    use crate::rtc_margin::{PhasePullOutcome, PhaseSource, RetainedSlotSchedule};
+    use core::num::NonZeroU32;
+
+    let mut sched = RetainedSlotSchedule::new(
+        1,
+        10_000,
+        NonZeroU32::new(1_000).unwrap(),
+        10_000,
+        5_000,
+        50,
+        5,
+        ClockQualityTier::CalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
+    let peer_eq = NonZeroU32::new(1).unwrap();
+    let peer_hi = NonZeroU32::new(2).unwrap();
+    let positive: bool = kani::any();
+    let second_ts = if positive { 11_004 } else { 10_996 };
+    let _ = sched.resync_from_peer_sample(peer_hi, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let _ = sched.resync_from_peer_sample(peer_hi, second_ts, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let learned = sched.ppm_trim();
+    assert!(learned == if positive { 4_000 } else { -4_000 });
+
+    // Two consecutive equal-tier chirps with symbolic jitter must preserve `ppm_trim`.
+    let j1: u8 = kani::any::<u8>() & 0x0F;
+    let j2: u8 = kani::any::<u8>() & 0x0F;
+    let out1 = sched.resync_from_peer_sample(
+        peer_eq,
+        12_000 + u64::from(j1),
+        0,
+        0,
+        ClockQualityTier::CalibratedRc,
+        15,
+    );
+    let out2 = sched.resync_from_peer_sample(
+        peer_eq,
+        13_000 + u64::from(j2),
+        0,
+        0,
+        ClockQualityTier::CalibratedRc,
+        15,
+    );
+    assert!(matches!(out1, PhasePullOutcome::Applied { .. }));
+    assert!(matches!(out2, PhasePullOutcome::Applied { .. }));
+    assert!(sched.ppm_trim() == learned);
+
+    kani::cover!(positive, "equal-tier preserves positive populated ppm_trim");
+    kani::cover!(
+        !positive,
+        "equal-tier preserves negative populated ppm_trim"
+    );
+}
+
+/// Proof #44 (HYP-11): Exact bounded `signed_ppm_clamped` above `u32::MAX` (`dt_true > u32::MAX`)
+/// with positive/negative symmetry and zero 64-bit division libcalls.
+#[kani::proof]
+#[kani::unwind(22)]
+#[kani::solver(kissat)]
+fn proof_hyp11_signed_ppm_clamped_above_u32_max() {
+    use crate::math::PPM_SCALE;
+    use crate::rtc_margin::signed_ppm_clamped;
+
+    // Pinned boundary witness above u32::MAX.
+    assert!(signed_ppm_clamped(4_295, true, 4_295_000_000, 5_000) == 1);
+    assert!(signed_ppm_clamped(4_295, false, 4_295_000_000, 5_000) == -1);
+    assert!(signed_ppm_clamped(4_294, true, 4_295_000_000, 5_000) == 0);
+    assert!(signed_ppm_clamped(4_294, false, 4_295_000_000, 5_000) == 0);
+
+    // Symbolic above-u32::MAX check against exact u64 multiplication inequalities (zero u128).
+    let extra_dt: u8 = kani::any();
+    let dt_true: u64 = 4_295_000_000u64 + u64::from(extra_dt);
+    let err_lo: u8 = kani::any();
+    let err_band: u8 = kani::any::<u8>() & 0x03;
+    let err_abs: u64 = 4_290 + u64::from(err_lo) + u64::from(err_band) * 10_000_000;
+    let positive: bool = kani::any();
+    let max_ppm: u32 = 5_000;
+
+    let got = signed_ppm_clamped(err_abs, positive, dt_true, max_ppm);
+    let sym = signed_ppm_clamped(err_abs, !positive, dt_true, max_ppm);
+    assert!(got == -sym);
+    assert!(got >= -(max_ppm as i32) && got <= max_ppm as i32);
+
+    let lhs = err_abs * u64::from(PPM_SCALE);
+    let cap_rhs = dt_true * u64::from(max_ppm);
+    if lhs >= cap_rhs {
+        assert!(
+            got == if positive {
+                max_ppm as i32
+            } else {
+                -(max_ppm as i32)
+            }
+        );
+    } else {
+        let mag = u64::from(got.unsigned_abs());
+        if got != 0 {
+            assert!((got > 0) == positive);
+        }
+        assert!(mag * dt_true <= lhs);
+        assert!((mag + 1) * dt_true > lhs);
+    }
+
+    kani::cover!(got == 1, "above-u32::MAX exact +1 ppm witness");
+    kani::cover!(got == -1, "above-u32::MAX exact -1 ppm witness");
+    kani::cover!(
+        got > 1 && got < 5_000,
+        "above-u32::MAX interior positive ppm witness"
+    );
+    kani::cover!(got == 5_000, "above-u32::MAX clamped +max_ppm witness");
 }

@@ -7,6 +7,7 @@
 mod common;
 
 use common::itf::{assert_all_actions_covered, ExpectStep, ItfTrace};
+use core::num::NonZeroU32;
 use miser::clocks::ClockQualityTier;
 use miser::handoff::Clock;
 use miser::retention::RtcAllocator;
@@ -25,8 +26,17 @@ const EXPECTED_VARS: &[&str] = &[
     "peerPpm",
     "phaseSource",
     "residualPhaseErrMs",
+    "ppmTrim",
+    "ppmTrimSet",
+    "freqRefKind",
+    "freqRefLocalMs",
+    "freqRefAnchorMs",
+    "clockLost",
     "schedState",
     "pulls",
+    "lockedSyncs",
+    "lastAnchorTsMs",
+    "lastPeerOffsetMs",
     "lastOpenRx",
     "lastCenter",
     "lastCloseRx",
@@ -75,10 +85,11 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
     let trace = ItfTrace::load_checked_in("clock_tier_rendezvous.itf.json");
     trace.assert_vars(EXPECTED_VARS);
 
+    let peer_id = NonZeroU32::new(1).unwrap();
     let mut sched = RetainedSlotSchedule::new(
         1,
         1_000,
-        PERIOD_MS,
+        NonZeroU32::new(PERIOD_MS).unwrap(),
         1_000,
         ClockQualityTier::CalibratedRc.default_ppm(),
         5_000,
@@ -94,6 +105,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         .expect("slot schedule must fit in RTC bank");
 
     let mut visited = BTreeSet::new();
+    let mut prev_clock_lost = false;
 
     for (step, st) in trace.states.iter().enumerate() {
         let action = st.field("lastAction").as_tag();
@@ -108,7 +120,11 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         let want_peer_ppm = st.field("peerPpm").as_u32();
         let want_source = parse_source(st.field("phaseSource").as_tag());
         let want_residual = st.field("residualPhaseErrMs").as_u32();
+        let want_ppm_trim = st.field("ppmTrim").as_i64() as i32;
+        let want_clock_lost = st.field("clockLost").as_bool();
         let want_state = st.field("schedState").as_tag();
+        let want_anchor_ts = st.field("lastAnchorTsMs").as_u64();
+        let want_peer_offset = st.field("lastPeerOffsetMs").as_i64();
         let want_open = st.field("lastOpenRx").as_u64();
         let want_center = st.field("lastCenter").as_u64();
         let want_close = st.field("lastCloseRx").as_u64();
@@ -136,6 +152,11 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                     .expect("valid wake advance must succeed");
                 assert_eq!(win.open_rx_at_ms, want_open, "step {step} open_rx");
                 assert_eq!(win.expected_center_ms, want_center, "step {step} center");
+                assert_eq!(
+                    sched.next_slot_ms(win.slots_advanced),
+                    Some(win.expected_center_ms),
+                    "step {step} canonical next_slot_ms identity"
+                );
                 assert_eq!(win.close_rx_at_ms, want_close, "step {step} close_rx");
                 assert_eq!(win.guard_ms, want_guard, "step {step} guard");
                 assert_eq!(win.slots_advanced, want_slots, "step {step} slots_advanced");
@@ -182,11 +203,12 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                     ScheduleExpired::ClockContinuityLost,
                     "step {step}"
                 );
-                sched.epoch_id = want_epoch;
+                sched.set_epoch_id(want_epoch);
             }
             "ActPeerPullIgnoredLower" => {
                 let before = sched;
                 let out = sched.resync_from_peer_sample(
+                    peer_id,
                     now,
                     0,
                     0,
@@ -198,8 +220,19 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                 assert_eq!(want_step, 0, "step {step}");
             }
             "ActPeerPullEqualAvg" => {
-                let out =
-                    sched.resync_from_peer_sample(now + 24, 0, 0, sched.clock_tier, MAX_STEP_MS);
+                let (rx_done, toa) = if want_peer_offset >= 0 {
+                    (now + want_peer_offset as u64, 0)
+                } else {
+                    (now, want_peer_offset.unsigned_abs() as u32)
+                };
+                let out = sched.resync_from_peer_sample(
+                    peer_id,
+                    rx_done,
+                    toa,
+                    0,
+                    sched.clock_tier(),
+                    MAX_STEP_MS,
+                );
                 assert_eq!(
                     out,
                     PhasePullOutcome::Applied {
@@ -211,9 +244,15 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                 );
             }
             "ActPeerPullHigherFull" => {
+                let (rx_done, toa) = if want_peer_offset >= 0 {
+                    (now + want_peer_offset as u64, 0)
+                } else {
+                    (now, want_peer_offset.unsigned_abs() as u32)
+                };
                 let out = sched.resync_from_peer_sample(
-                    now,
-                    24,
+                    peer_id,
+                    rx_done,
+                    toa,
                     0,
                     ClockQualityTier::Xtal32k,
                     MAX_STEP_MS,
@@ -229,28 +268,41 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                 );
             }
             "ActAnchorResync" => {
-                sched = RetainedSlotSchedule::new(
-                    want_epoch,
-                    want_phase,
-                    PERIOD_MS,
-                    want_last_sync,
-                    want_tier.default_ppm(),
-                    want_peer_ppm,
-                    JITTER_FLOOR_MS,
-                    want_tier,
-                    PhaseSource::AuthoritativeAnchor,
-                );
+                if prev_clock_lost {
+                    sched.reanchor_epoch(
+                        want_epoch,
+                        now,
+                        want_anchor_ts,
+                        want_phase,
+                        want_tier,
+                        want_tier.default_ppm(),
+                    );
+                } else {
+                    if want_tier != sched.clock_tier() {
+                        sched.set_clock_tier(want_tier, want_tier.default_ppm());
+                    }
+                    let learned = sched
+                        .observe_anchor_sync(now, want_anchor_ts, want_phase)
+                        .expect("authoritative anchor sync must succeed");
+                    assert_eq!(
+                        learned, want_ppm_trim,
+                        "step {step} observe_anchor_sync trim"
+                    );
+                }
             }
             other => panic!("unexpected action `{other}`"),
         }
 
-        assert_eq!(sched.epoch_id, want_epoch, "step {step}");
-        assert_eq!(sched.phase_ms, want_phase, "step {step}");
-        assert_eq!(sched.last_sync_ms, want_last_sync, "step {step}");
-        assert_eq!(sched.clock_tier, want_tier, "step {step}");
-        assert_eq!(sched.peer_ppm, want_peer_ppm, "step {step}");
-        assert_eq!(sched.phase_source, want_source, "step {step}");
+        prev_clock_lost = want_clock_lost;
+
+        assert_eq!(sched.epoch_id(), want_epoch, "step {step}");
+        assert_eq!(sched.phase_ms(), want_phase, "step {step}");
+        assert_eq!(sched.last_sync_ms(), want_last_sync, "step {step}");
+        assert_eq!(sched.clock_tier(), want_tier, "step {step}");
+        assert_eq!(sched.peer_ppm(), want_peer_ppm, "step {step}");
+        assert_eq!(sched.phase_source(), want_source, "step {step}");
         assert_eq!(sched.residual_phase_err_ms(), want_residual, "step {step}");
+        assert_eq!(sched.ppm_trim(), want_ppm_trim, "step {step}");
         expect.verified();
     }
 

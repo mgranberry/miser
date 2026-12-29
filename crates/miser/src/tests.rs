@@ -1298,10 +1298,13 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     );
 
     // 3. RetainedSlotSchedule multi-miss advance, RtcStorable roundtrip & peer phase pull
+    let p1000 = core::num::NonZeroU32::new(1_000).unwrap();
+    let peer_a = core::num::NonZeroU32::new(1).unwrap();
+    let peer_b = core::num::NonZeroU32::new(2).unwrap();
     let mut sched = RetainedSlotSchedule::new(
         2,
         1_000,
-        1_000,
+        p1000,
         1_000,
         5_000,
         5_000,
@@ -1318,6 +1321,10 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     let win = sched.advance_missed_slots(4_000, 50).unwrap();
     assert_eq!(win.slots_advanced, 4);
     assert_eq!(win.expected_center_ms, 5_000);
+    assert_eq!(
+        sched.next_slot_ms(win.slots_advanced),
+        Some(win.expected_center_ms)
+    );
     assert_eq!(win.guard_ms, 45);
     assert_eq!(win.open_rx_at_ms, 4_955);
     assert_eq!(win.close_rx_at_ms, 5_045);
@@ -1334,33 +1341,33 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     assert_eq!(slot.restore(&bank).unwrap(), sched);
 
     assert_eq!(
-        sched.resync_from_peer_sample(4_000, 0, 0, ClockQualityTier::UncalibratedRc, 15),
+        sched.resync_from_peer_sample(peer_a, 4_000, 0, 0, ClockQualityTier::UncalibratedRc, 15),
         PhasePullOutcome::IgnoredLowerTier
     );
     assert_eq!(
-        sched.resync_from_peer_sample(4_024, 0, 0, ClockQualityTier::CalibratedRc, 15),
+        sched.resync_from_peer_sample(peer_a, 4_024, 0, 0, ClockQualityTier::CalibratedRc, 15),
         PhasePullOutcome::Applied {
             applied_step_ms: 12,
             residual_error_ms: 0,
             source: PhaseSource::PeerCoasting,
         }
     );
-    assert_eq!(sched.phase_ms, 1_012);
-    assert_eq!(sched.last_sync_ms, 1_000); // peer trim never resets coasting horizon
-    assert_eq!(sched.phase_source, PhaseSource::PeerCoasting);
+    assert_eq!(sched.phase_ms(), 1_012);
+    assert_eq!(sched.last_sync_ms(), 1_000); // peer trim never resets coasting horizon
+    assert_eq!(sched.phase_source(), PhaseSource::PeerCoasting);
     assert_eq!(sched.residual_phase_err_ms(), 0);
 
     // Clamped peer pull retains uncompensated residual_error_ms in guard computation and RTC retention.
     let mut clamped = sched;
     assert_eq!(
-        clamped.resync_from_peer_sample(4_062, 0, 0, ClockQualityTier::Xtal32k, 15),
+        clamped.resync_from_peer_sample(peer_a, 4_062, 0, 0, ClockQualityTier::Xtal32k, 15),
         PhasePullOutcome::Applied {
             applied_step_ms: 15,
             residual_error_ms: 35,
             source: PhaseSource::PeerCoasting,
         }
     );
-    assert_eq!(clamped.phase_ms, 1_027);
+    assert_eq!(clamped.phase_ms(), 1_027);
     assert_eq!(clamped.residual_phase_err_ms(), 35);
     // Guard at elapsed=0 is jitter_floor (5) + residual (35) = 40; max coasting horizon shrinks accordingly.
     assert_eq!(clamped.guard_ms_at(0), 40);
@@ -1373,7 +1380,11 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     // With max_guard_ms=60, advance succeeds and retains the full residual in guard_ms.
     let clamped_win = clamped.advance_missed_slots(1_500, 60).unwrap();
     assert_eq!(clamped_win.guard_ms, 51);
-    assert!(clamped_win.guard_ms >= u64::from(clamped.jitter_floor_ms) + 35);
+    assert_eq!(
+        clamped.next_slot_ms(clamped_win.slots_advanced),
+        Some(clamped_win.expected_center_ms)
+    );
+    assert!(clamped_win.guard_ms >= u64::from(clamped.jitter_floor_ms()) + 35);
     // RtcStorable roundtrip preserves residual_phase_err_ms across deep sleep.
     slot.stash(&mut bank, &clamped).unwrap();
     assert_eq!(slot.restore(&bank).unwrap(), clamped);
@@ -1383,7 +1394,7 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     let mut anchor_trim = RetainedSlotSchedule::new(
         2,
         10_000,
-        1_000,
+        p1000,
         10_000,
         5_000,
         50,
@@ -1391,23 +1402,40 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         ClockQualityTier::CalibratedRc,
         PhaseSource::AuthoritativeAnchor,
     );
-    assert_eq!(anchor_trim.observe_anchor_sync(10_000, 10_000), 0);
-    assert_eq!(anchor_trim.observe_anchor_sync(110_500, 110_000), 5_000);
+    assert_eq!(
+        anchor_trim.observe_anchor_sync(10_000, 10_000, 10_000),
+        Ok(0)
+    );
+    assert_eq!(
+        anchor_trim.observe_anchor_sync(110_500, 110_000, 110_500),
+        Ok(5_000)
+    );
     assert_eq!(anchor_trim.ppm_trim(), 5_000);
     assert_eq!(anchor_trim.residual_phase_err_ms(), 0);
-    // Predict 100 slots (100_000 ms true time) -> 10_000 + 100_500 = 110_500 ms (0 ms residual error!).
-    assert_eq!(anchor_trim.next_slot_ms(100), Some(110_500));
+    // Predict 100 slots (100_000 ms true time) -> 110_500 + 100_500 = 211_000 ms.
+    assert_eq!(anchor_trim.next_slot_ms(100), Some(211_000));
     // Verify advance_missed_slots uses the trimmed slot center when coasting.
-    anchor_trim.phase_ms = 110_500;
     let coast_win = anchor_trim.advance_missed_slots(120_000, 100).unwrap();
     // 10 true slots (10_000 ms) -> local center = 110_500 + 10_050 = 120_550 ms.
     assert_eq!(coast_win.slots_advanced, 10);
     assert_eq!(coast_win.expected_center_ms, 120_550);
+    assert_eq!(
+        anchor_trim.next_slot_ms(coast_win.slots_advanced),
+        Some(coast_win.expected_center_ms)
+    );
+    // Stale/duplicate anchor sync rejected without mutating state.
+    let before_stale_anchor = anchor_trim;
+    assert_eq!(
+        anchor_trim.observe_anchor_sync(110_500, 110_000, 110_500),
+        Err(ScheduleExpired::ClockContinuityLost)
+    );
+    assert_eq!(anchor_trim, before_stale_anchor);
+
     // Spoofed/noisy anchor jump clamps strictly to ±clock_tier.max_ppm() (±5_000 ppm).
     let mut spoof_anchor = RetainedSlotSchedule::new(
         2,
         10_000,
-        1_000,
+        p1000,
         10_000,
         5_000,
         50,
@@ -1415,12 +1443,31 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         ClockQualityTier::CalibratedRc,
         PhaseSource::AuthoritativeAnchor,
     );
-    assert_eq!(spoof_anchor.observe_anchor_sync(10_000, 10_000), 0);
-    assert_eq!(spoof_anchor.observe_anchor_sync(50_000, 20_000), 5_000);
+    assert_eq!(
+        spoof_anchor.observe_anchor_sync(10_000, 10_000, 10_000),
+        Ok(0)
+    );
+    assert_eq!(
+        spoof_anchor.observe_anchor_sync(50_000, 20_000, 50_000),
+        Ok(5_000)
+    );
     assert_eq!(spoof_anchor.ppm_trim(), 5_000);
     // RtcStorable roundtrip preserves learned ppm_trim and frequency reference across deep sleep.
     slot.stash(&mut bank, &anchor_trim).unwrap();
     assert_eq!(slot.restore(&bank).unwrap(), anchor_trim);
+    // Reconfiguration (`set_clock_tier`, `reconfigure_period`, `set_epoch_id`) always preserves RtcStorable roundtrip.
+    {
+        let mut reconf = anchor_trim;
+        reconf.set_clock_tier(ClockQualityTier::Xtal32k, 50);
+        assert_eq!(reconf.ppm_trim(), 50); // clamped from 5_000 to Xtal32k::max_ppm()
+        slot.stash(&mut bank, &reconf).unwrap();
+        assert_eq!(slot.restore(&bank).unwrap(), reconf);
+
+        reconf.set_clock_tier(ClockQualityTier::Unknown, 70_000);
+        assert_eq!(reconf.ppm_trim(), 0);
+        slot.stash(&mut bank, &reconf).unwrap();
+        assert_eq!(slot.restore(&bank).unwrap(), reconf);
+    }
     // Canonical RtcStorable decode rejects non-zero unused words and out-of-range ppm_trim.
     {
         use crate::retention::{RetentionError, RtcStorable};
@@ -1450,6 +1497,243 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
             RetainedSlotSchedule::decode_from_words(|i| bad_range[i]),
             Err(RetentionError::InvalidPayload)
         );
+        // 4. HigherPeer (tag 2) with peer_id == 0 -> InvalidPayload.
+        let mut bad_peer_id = words;
+        bad_peer_id[9] = (bad_peer_id[9] & !(0x03 << 16)) | (2 << 16);
+        bad_peer_id[14] = 0;
+        assert_eq!(
+            RetainedSlotSchedule::decode_from_words(|i| bad_peer_id[i]),
+            Err(RetentionError::InvalidPayload)
+        );
+    }
+
+    // Finding 1 regression: NO double-counting of learned frequency skew.
+    // (phase=10_000, period=1_000, chirps at 10_000 & 11_005) MUST predict 12_010 (not 12_015).
+    {
+        let mut no_double = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        assert_eq!(
+            no_double.resync_from_peer_sample(peer_a, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::Applied {
+                applied_step_ms: 0,
+                residual_error_ms: 0,
+                source: PhaseSource::PeerCoasting,
+            }
+        );
+        assert_eq!(
+            no_double.resync_from_peer_sample(peer_a, 11_005, 0, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::Applied {
+                applied_step_ms: 5,
+                residual_error_ms: 0,
+                source: PhaseSource::PeerCoasting,
+            }
+        );
+        assert_eq!(no_double.ppm_trim(), 5_000);
+        assert_eq!(no_double.phase_ms(), 11_005);
+        assert_eq!(no_double.next_slot_ms(1), Some(12_010));
+        let next_win = no_double.advance_missed_slots(11_100, 100).unwrap();
+        assert_eq!(next_win.expected_center_ms, 12_010);
+        assert_eq!(
+            no_double.next_slot_ms(next_win.slots_advanced),
+            Some(next_win.expected_center_ms)
+        );
+        // 3rd chirp arriving on the trimmed lattice at 12_010 has 0 innovation error.
+        assert_eq!(
+            no_double.resync_from_peer_sample(peer_a, 12_010, 0, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::Applied {
+                applied_step_ms: 0,
+                residual_error_ms: 0,
+                source: PhaseSource::PeerCoasting,
+            }
+        );
+    }
+
+    // Finding 2 regression: Missed-period aliasing rejection (101 periods at +5_000 ppm) & peer_id isolation.
+    {
+        let mut alias_guard = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        let _ = alias_guard.resync_from_peer_sample(
+            peer_a,
+            10_000,
+            0,
+            0,
+            ClockQualityTier::Xtal32k,
+            15,
+        );
+        // 101 periods at +5_000 ppm -> dt_local = 101_505 ms; worst-case drift > period / 4 -> MUST NOT alias to -4_852 ppm!
+        let _ = alias_guard.resync_from_peer_sample(
+            peer_a,
+            111_505,
+            0,
+            0,
+            ClockQualityTier::Xtal32k,
+            15,
+        );
+        assert_eq!(alias_guard.ppm_trim(), 0);
+
+        // Unrelated peer_b must NOT differentiate against peer_a's frequency reference.
+        let mut peer_iso = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        let _ =
+            peer_iso.resync_from_peer_sample(peer_a, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+        let _ =
+            peer_iso.resync_from_peer_sample(peer_b, 11_005, 0, 0, ClockQualityTier::Xtal32k, 15);
+        assert_eq!(peer_iso.ppm_trim(), 0);
+    }
+
+    // Finding 3 & 6 regressions: invalid/stale peer timestamps & positive phase overflow do not mutate state.
+    {
+        let mut guard = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        let before = guard;
+        assert_eq!(
+            guard.resync_from_peer_sample(peer_a, 50, 100, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::InvalidTimestamp
+        );
+        assert_eq!(guard, before);
+        assert_eq!(
+            guard.resync_from_peer_sample(peer_a, 9_999, 0, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::StaleTimestamp
+        );
+        assert_eq!(guard, before);
+
+        // Duplicate timestamp against populated HigherPeer ref rejected without mutating state.
+        let _ = guard.resync_from_peer_sample(peer_a, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+        let after_first = guard;
+        assert_eq!(
+            guard.resync_from_peer_sample(peer_a, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15),
+            PhasePullOutcome::StaleTimestamp
+        );
+        assert_eq!(guard, after_first);
+
+        // Positive phase saturation near u64::MAX fails closed with TimestampOverflow without mutation.
+        let mut near_max = RetainedSlotSchedule::new(
+            2,
+            u64::MAX - 2,
+            p1000,
+            u64::MAX - 1_000,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        let near_max_before = near_max;
+        assert_eq!(
+            near_max.resync_from_peer_sample(
+                peer_a,
+                u64::MAX - 1_000 + 3,
+                0,
+                0,
+                ClockQualityTier::Xtal32k,
+                15,
+            ),
+            PhasePullOutcome::TimestampOverflow
+        );
+        assert_eq!(near_max, near_max_before);
+    }
+
+    // Finding 5 regression: high-ppm (sum_ppm >= PPM_SCALE) respects active ppm_trim.
+    {
+        let mut high_ppm_trim = RetainedSlotSchedule::new(
+            2,
+            10_000,
+            p1000,
+            10_000,
+            500_000,
+            500_000,
+            0,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        assert_eq!(
+            high_ppm_trim.observe_anchor_sync(10_000, 10_000, 10_000),
+            Ok(0)
+        );
+        assert_eq!(
+            high_ppm_trim.observe_anchor_sync(11_005, 11_000, 10_000),
+            Ok(5_000)
+        );
+        // At now == last_sync_ms == 11_005, phase_ms == 10_000, trim == +5_000 ppm:
+        // slot 1 is at 10_000 + 1_005 = 11_005 == last_sync_ms!
+        let w = high_ppm_trim.advance_missed_slots(11_005, 10).unwrap();
+        assert_eq!(w.slots_advanced, 1);
+        assert_eq!(w.expected_center_ms, 11_005);
+        assert_eq!(w.guard_ms, 0);
+        assert_eq!(
+            high_ppm_trim.next_slot_ms(w.slots_advanced),
+            Some(w.expected_center_ms)
+        );
+        // Also with sum_ppm > PPM_SCALE: exact hit on trimmed slot 1 succeeds!
+        high_ppm_trim.set_drift_bounds(600_000, 600_000, 0);
+        let w_gt = high_ppm_trim.advance_missed_slots(11_005, 0).unwrap();
+        assert_eq!(w_gt.slots_advanced, 1);
+        assert_eq!(w_gt.expected_center_ms, 11_005);
+        assert_eq!(
+            high_ppm_trim.next_slot_ms(w_gt.slots_advanced),
+            Some(w_gt.expected_center_ms)
+        );
+    }
+
+    // Finding 7 regression: exact long-baseline signed_ppm_clamped above u32::MAX (positive & negative symmetry).
+    {
+        use crate::rtc_margin::signed_ppm_clamped;
+        assert_eq!(signed_ppm_clamped(4_295, true, 4_295_000_000, 5_000), 1);
+        assert_eq!(signed_ppm_clamped(4_295, false, 4_295_000_000, 5_000), -1);
+        assert_eq!(signed_ppm_clamped(4_294, true, 4_295_000_000, 5_000), 0);
+        assert_eq!(signed_ppm_clamped(4_294, false, 4_295_000_000, 5_000), 0);
+        assert_eq!(
+            signed_ppm_clamped(1_000_000_000, true, 1_000_000_000_000, 5_000),
+            1_000
+        );
+        assert_eq!(
+            signed_ppm_clamped(1_000_000_000, false, 1_000_000_000_000, 5_000),
+            -1_000
+        );
+        assert_eq!(
+            signed_ppm_clamped(u64::MAX - 1, true, u64::MAX, 5_000),
+            5_000
+        );
+        assert_eq!(
+            signed_ppm_clamped(u64::MAX - 1, false, u64::MAX, 5_000),
+            -5_000
+        );
     }
 
     // Frequency-trim learning from consecutive higher-tier peer chirps (Xtal32k -> CalibratedRc):
@@ -1458,7 +1742,7 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     let mut peer_trim = RetainedSlotSchedule::new(
         2,
         10_000,
-        1_000,
+        p1000,
         10_000,
         5_000,
         50,
@@ -1466,20 +1750,20 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         ClockQualityTier::CalibratedRc,
         PhaseSource::AuthoritativeAnchor,
     );
-    let _ = peer_trim.resync_from_peer_sample(10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let _ = peer_trim.resync_from_peer_sample(peer_a, 10_000, 0, 0, ClockQualityTier::Xtal32k, 15);
     assert_eq!(peer_trim.ppm_trim(), 0);
-    let _ = peer_trim.resync_from_peer_sample(29_904, 0, 0, ClockQualityTier::Xtal32k, 15);
+    let _ = peer_trim.resync_from_peer_sample(peer_a, 29_904, 0, 0, ClockQualityTier::Xtal32k, 15);
     assert_eq!(peer_trim.ppm_trim(), -4_800);
     assert_eq!(
         peer_trim.next_slot_ms(20),
-        Some(peer_trim.phase_ms + 19_904)
+        Some(peer_trim.phase_ms() + 19_904)
     );
 
     // Carbon review #1: exact O(1) multi-miss advance on 140_000 ppm UncalibratedRc schedule
     let uncal = RetainedSlotSchedule::new(
         1,
         0,
-        1,
+        core::num::NonZeroU32::new(1).unwrap(),
         0,
         70_000,
         70_000,
@@ -1490,33 +1774,44 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
     let uncal_win = uncal.advance_missed_slots(0, 20_000).unwrap();
     assert_eq!(uncal_win.slots_advanced, 11_628);
     assert_eq!(uncal_win.expected_center_ms, 11_628);
+    assert_eq!(
+        uncal.next_slot_ms(uncal_win.slots_advanced),
+        Some(uncal_win.expected_center_ms)
+    );
     assert_eq!(uncal_win.guard_ms, 11_628);
     assert_eq!(uncal_win.open_rx_at_ms, 0);
 
     // Carbon review #2b & #2c: local Unknown tier ignored; negative step near phase_ms == 0 preserves lattice mod period
     let mut unknown_sched = sched;
-    unknown_sched.clock_tier = ClockQualityTier::Unknown;
+    unknown_sched.set_clock_tier(ClockQualityTier::Unknown, 70_000);
     let unknown_before = unknown_sched;
     assert_eq!(
-        unknown_sched.resync_from_peer_sample(4_024, 0, 0, ClockQualityTier::Xtal32k, 15),
+        unknown_sched.resync_from_peer_sample(peer_a, 4_024, 0, 0, ClockQualityTier::Xtal32k, 15),
         PhasePullOutcome::IgnoredLowerTier
     );
     assert_eq!(unknown_sched, unknown_before);
 
-    let mut near_zero = sched;
-    near_zero.phase_ms = 5;
-    near_zero.period_ms = 1_000;
-    near_zero.last_sync_ms = 0;
+    let mut near_zero = RetainedSlotSchedule::new(
+        2,
+        5,
+        p1000,
+        0,
+        5_000,
+        5_000,
+        5,
+        ClockQualityTier::CalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
     assert_eq!(
-        near_zero.resync_from_peer_sample(993, 0, 0, ClockQualityTier::Xtal32k, 15),
+        near_zero.resync_from_peer_sample(peer_a, 993, 0, 0, ClockQualityTier::Xtal32k, 15),
         PhasePullOutcome::Applied {
             applied_step_ms: -12,
             residual_error_ms: 0,
             source: PhaseSource::PeerCoasting,
         }
     );
-    assert_eq!(near_zero.phase_ms, 993);
-    assert_eq!(near_zero.last_sync_ms, 0);
+    assert_eq!(near_zero.phase_ms(), 993);
+    assert_eq!(near_zero.last_sync_ms(), 0);
 
     // 4. WakeScheduler::cancel clears only the target hook's queued state
     let mut ws = WakeScheduler::<2>::new(5_000, 100);

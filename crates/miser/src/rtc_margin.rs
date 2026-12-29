@@ -2,6 +2,8 @@
 //! tracker, pairwise drift-overlap math, retained multi-miss deep-sleep slot advance,
 //! and bounded clock-tier phase pull (`HYP-11`).
 
+use core::num::NonZeroU32;
+
 pub use crate::clocks::ClockQualityTier;
 use crate::handoff::{Clock, Elapsed};
 use crate::math::{
@@ -518,8 +520,14 @@ const MIN_FREQ_EST_DT_MS: u64 = 1_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FreqRefState {
     None,
-    Anchor { local_ms: u64, anchor_ms: u64 },
-    HigherPeer { peer_slot_ms: u64 },
+    Anchor {
+        local_ms: u64,
+        anchor_ms: u64,
+    },
+    HigherPeer {
+        peer_id: NonZeroU32,
+        peer_slot_ms: u64,
+    },
 }
 
 /// Apply a signed frequency trim (`ppm_trim` in ppm) to a nominal duration in ms without
@@ -540,28 +548,60 @@ pub const fn apply_ppm_trim_ms(nominal_ms: u64, ppm_trim: i32) -> Option<u64> {
     }
 }
 
-/// Compute bounded signed ppm `clamp(sign * floor(err_abs * 1_000_000 / dt_true), ±max_ppm)`
-/// with zero 64-bit division libcalls (`mul_div_floor_u64_by_u32` with right-shift scaling
-/// when `dt_true > u32::MAX`).
+/// Compute exact bounded signed ppm `clamp(sign * floor(err_abs * 1_000_000 / dt_true), ±max_ppm)`
+/// over the full `u64` domain with zero 64-bit division libcalls, zero `u128`, and zero overflow.
+///
+/// Uses a 20-step overflow-free modular double-and-add on `PPM_SCALE` (`1_000_000 < 2^20`) when
+/// `err_abs < dt_true`, maintaining `quot * dt_true + rem == err_abs * processed_bits` with
+/// `0 <= rem < dt_true`.
 #[inline]
-const fn signed_ppm_clamped(err_abs: u64, positive: bool, dt_true: u64, max_ppm: u32) -> i32 {
+pub(crate) const fn signed_ppm_clamped(
+    err_abs: u64,
+    positive: bool,
+    dt_true: u64,
+    max_ppm: u32,
+) -> i32 {
     if dt_true == 0 || max_ppm == 0 || err_abs == 0 {
         return 0;
     }
     let max_i32 = max_ppm as i32;
-    let min_ratio = (PPM_SCALE / max_ppm) as u64;
-    if min_ratio == 0 || err_abs.saturating_mul(min_ratio) >= dt_true {
+    let clamped_cap = if max_ppm <= PPM_SCALE {
+        max_ppm
+    } else {
+        PPM_SCALE
+    };
+    if err_abs >= dt_true {
         return if positive { max_i32 } else { -max_i32 };
     }
-    let (num, den) = if dt_true <= u32::MAX as u64 {
-        (err_abs, dt_true as u32)
+    // Exact 20-step double-and-add for `floor(err_abs * PPM_SCALE / dt_true)` where `err_abs < dt_true`.
+    // Invariant: `0 <= rem < dt_true` and `quot * dt_true + rem == err_abs * prefix(PPM_SCALE)`.
+    let mut quot: u32 = 0;
+    let mut rem: u64 = 0;
+    let mut bit: u32 = 20;
+    while bit > 0 {
+        bit -= 1;
+        quot <<= 1;
+        let to_dt = dt_true - rem;
+        if rem >= to_dt {
+            rem -= to_dt;
+            quot += 1;
+        } else {
+            rem += rem;
+        }
+        if ((PPM_SCALE >> bit) & 1) != 0 {
+            let gap = dt_true - err_abs;
+            if rem >= gap {
+                rem -= gap;
+                quot += 1;
+            } else {
+                rem += err_abs;
+            }
+        }
+    }
+    let mag = if quot <= clamped_cap {
+        quot as i32
     } else {
-        let shift = 32 - dt_true.leading_zeros();
-        (err_abs >> shift, (dt_true >> shift) as u32)
-    };
-    let mag = match mul_div_floor_u64_by_u32(num, PPM_SCALE, den) {
-        Some(v) if v <= max_ppm as u64 => v as i32,
-        _ => max_i32,
+        max_i32
     };
     if positive {
         mag
@@ -651,11 +691,12 @@ pub enum ScheduleExpired {
 /// First usable future periodic RX window computed by [`RetainedSlotSchedule::advance_missed_slots`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NextWakeWindow {
-    /// Number of periods advanced from `phase_ms` (`expected_center_ms == phase_ms + slots_advanced * period_ms`).
+    /// Number of periods advanced from `phase_ms`
+    /// (`Some(expected_center_ms) == schedule.next_slot_ms(slots_advanced)`).
     pub slots_advanced: u64,
     /// Earliest RX listen open timestamp (`expected_center_ms - guard_ms`, guaranteed `>= now_ms`).
     pub open_rx_at_ms: u64,
-    /// Nominal expected slot center timestamp.
+    /// Expected slot center timestamp (`schedule.next_slot_ms(slots_advanced)`).
     pub expected_center_ms: u64,
     /// Latest RX listen close timestamp (`expected_center_ms + guard_ms`).
     pub close_rx_at_ms: u64,
@@ -666,8 +707,16 @@ pub struct NextWakeWindow {
 /// Outcome of [`RetainedSlotSchedule::resync_from_peer_sample`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhasePullOutcome {
-    /// Peer sample ignored (peer tier is `Unknown` or strictly lower than local tier, or `period_ms == 0`).
+    /// Peer sample ignored (peer tier is `Unknown` or strictly lower than local tier, or local tier is `Unknown`).
     IgnoredLowerTier,
+    /// Reconstructed peer slot timestamp underflowed (`rx_done_ms < frame_toa_ms + subslot_offset_ms`);
+    /// schedule left unchanged.
+    InvalidTimestamp,
+    /// Reconstructed peer slot timestamp is stale (`< last_sync_ms` or `<= last_freq_ref_ms`);
+    /// schedule left unchanged.
+    StaleTimestamp,
+    /// Applying the phase pull would overflow `u64` timestamps; schedule left unchanged.
+    TimestampOverflow,
     /// Bounded phase correction applied; schedule is marked [`PhaseSource::PeerCoasting`].
     Applied {
         /// Signed phase adjustment applied in ms (`-max_step_ms..=max_step_ms`).
@@ -686,37 +735,19 @@ pub enum PhasePullOutcome {
 /// frequency-trim learning (`HYP-11`).
 ///
 /// Implements [`RtcStorable`] (`TAG = RtcBlockTag::SLOT_SCHEDULE`, `VERSION = 2`, `16` words,
-/// zero stack scratch). Private `residual_phase_err_ms`, `ppm_trim`, and frequency-reference
-/// fields prevent callers from forging out-of-range frequency trims or clearing uncompensated
-/// clamp residuals via struct-literal construction:
-///
-/// ```compile_fail
-/// use miser::clocks::ClockQualityTier;
-/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
-///
-/// let _forged = RetainedSlotSchedule {
-///     epoch_id: 1,
-///     phase_ms: 1_000,
-///     period_ms: 1_000,
-///     last_sync_ms: 1_000,
-///     local_ppm: 5_000,
-///     peer_ppm: 5_000,
-///     jitter_floor_ms: 5,
-///     clock_tier: ClockQualityTier::CalibratedRc,
-///     phase_source: PhaseSource::AuthoritativeAnchor,
-///     residual_phase_err_ms: 0,
-///     ppm_trim: Some(999_999),
-/// };
-/// ```
+/// zero stack scratch). All fields are private and coupled invariants (`period_ms != 0`,
+/// `|ppm_trim| <= clock_tier.max_ppm()`, epoch/period/tier consistency of `freq_ref`) are
+/// maintained across every mutator so `encode -> decode` always round-trips.
 ///
 /// ```
+/// use core::num::NonZeroU32;
 /// use miser::clocks::ClockQualityTier;
 /// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
 ///
 /// let sched = RetainedSlotSchedule::new(
 ///     1,
 ///     1_000,
-///     1_000,
+///     NonZeroU32::new(1_000).unwrap(),
 ///     1_000,
 ///     5_000,
 ///     5_000,
@@ -724,20 +755,91 @@ pub enum PhasePullOutcome {
 ///     ClockQualityTier::CalibratedRc,
 ///     PhaseSource::AuthoritativeAnchor,
 /// );
+/// assert_eq!(sched.epoch_id(), 1);
+/// assert_eq!(sched.phase_ms(), 1_000);
+/// assert_eq!(sched.period_ms(), 1_000);
+/// assert_eq!(sched.last_sync_ms(), 1_000);
+/// assert_eq!(sched.local_ppm(), 5_000);
+/// assert_eq!(sched.peer_ppm(), 5_000);
+/// assert_eq!(sched.jitter_floor_ms(), 5);
+/// assert_eq!(sched.clock_tier(), ClockQualityTier::CalibratedRc);
+/// assert_eq!(sched.phase_source(), PhaseSource::AuthoritativeAnchor);
 /// assert_eq!(sched.residual_phase_err_ms(), 0);
 /// assert_eq!(sched.ppm_trim(), 0);
 /// ```
+///
+/// Private coupled fields cannot be mutated directly on a constructed schedule:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use miser::clocks::ClockQualityTier;
+/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+///
+/// let mut sched = RetainedSlotSchedule::new(
+///     1, 1_000, NonZeroU32::new(1_000).unwrap(), 1_000,
+///     5_000, 5_000, 5, ClockQualityTier::CalibratedRc, PhaseSource::AuthoritativeAnchor,
+/// );
+/// sched.clock_tier = ClockQualityTier::Xtal32k;
+/// ```
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use miser::clocks::ClockQualityTier;
+/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+///
+/// let mut sched = RetainedSlotSchedule::new(
+///     1, 1_000, NonZeroU32::new(1_000).unwrap(), 1_000,
+///     5_000, 5_000, 5, ClockQualityTier::CalibratedRc, PhaseSource::AuthoritativeAnchor,
+/// );
+/// sched.period_ms = NonZeroU32::new(500).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use miser::clocks::ClockQualityTier;
+/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+///
+/// let mut sched = RetainedSlotSchedule::new(
+///     1, 1_000, NonZeroU32::new(1_000).unwrap(), 1_000,
+///     5_000, 5_000, 5, ClockQualityTier::CalibratedRc, PhaseSource::AuthoritativeAnchor,
+/// );
+/// sched.phase_ms = 2_000;
+/// ```
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use miser::clocks::ClockQualityTier;
+/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+///
+/// let mut sched = RetainedSlotSchedule::new(
+///     1, 1_000, NonZeroU32::new(1_000).unwrap(), 1_000,
+///     5_000, 5_000, 5, ClockQualityTier::CalibratedRc, PhaseSource::AuthoritativeAnchor,
+/// );
+/// sched.ppm_trim = Some(999_999);
+/// ```
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use miser::clocks::ClockQualityTier;
+/// use miser::rtc_margin::{PhaseSource, RetainedSlotSchedule};
+///
+/// let mut sched = RetainedSlotSchedule::new(
+///     1, 1_000, NonZeroU32::new(1_000).unwrap(), 1_000,
+///     5_000, 5_000, 5, ClockQualityTier::CalibratedRc, PhaseSource::AuthoritativeAnchor,
+/// );
+/// sched.residual_phase_err_ms = 0;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSlotSchedule {
-    pub epoch_id: u32,
-    pub phase_ms: u64,
-    pub period_ms: u32,
-    pub last_sync_ms: u64,
-    pub local_ppm: u32,
-    pub peer_ppm: u32,
-    pub jitter_floor_ms: u32,
-    pub clock_tier: ClockQualityTier,
-    pub phase_source: PhaseSource,
+    epoch_id: u32,
+    phase_ms: u64,
+    period_ms: NonZeroU32,
+    last_sync_ms: u64,
+    local_ppm: u32,
+    peer_ppm: u32,
+    jitter_floor_ms: u32,
+    clock_tier: ClockQualityTier,
+    phase_source: PhaseSource,
     /// Uncompensated phase error in ms left over from a clamped peer phase pull (`0` on
     /// construction or authoritative anchor sync). Folded into all RX guard calculations.
     residual_phase_err_ms: u32,
@@ -757,7 +859,7 @@ impl RetainedSlotSchedule {
     pub const fn new(
         epoch_id: u32,
         phase_ms: u64,
-        period_ms: u32,
+        period_ms: NonZeroU32,
         last_sync_ms: u64,
         local_ppm: u32,
         peer_ppm: u32,
@@ -781,6 +883,66 @@ impl RetainedSlotSchedule {
         }
     }
 
+    /// Monotonic clock epoch identifier.
+    #[inline]
+    pub const fn epoch_id(&self) -> u32 {
+        self.epoch_id
+    }
+
+    /// Anchor slot timestamp in local monotonic milliseconds.
+    #[inline]
+    pub const fn phase_ms(&self) -> u64 {
+        self.phase_ms
+    }
+
+    /// Nominal slot period in milliseconds (always non-zero).
+    #[inline]
+    pub const fn period_ms(&self) -> u32 {
+        self.period_ms.get()
+    }
+
+    /// Nominal slot period as [`NonZeroU32`].
+    #[inline]
+    pub const fn period_nonzero(&self) -> NonZeroU32 {
+        self.period_ms
+    }
+
+    /// Timestamp of the most recent authoritative anchor sync in local monotonic milliseconds.
+    #[inline]
+    pub const fn last_sync_ms(&self) -> u64 {
+        self.last_sync_ms
+    }
+
+    /// Local oscillator worst-case drift bound in ppm.
+    #[inline]
+    pub const fn local_ppm(&self) -> u32 {
+        self.local_ppm
+    }
+
+    /// Peer oscillator worst-case drift bound in ppm.
+    #[inline]
+    pub const fn peer_ppm(&self) -> u32 {
+        self.peer_ppm
+    }
+
+    /// Fixed RX jitter floor in milliseconds.
+    #[inline]
+    pub const fn jitter_floor_ms(&self) -> u32 {
+        self.jitter_floor_ms
+    }
+
+    /// Local clock quality tier.
+    #[inline]
+    pub const fn clock_tier(&self) -> ClockQualityTier {
+        self.clock_tier
+    }
+
+    /// Provenance of the schedule's phase reference.
+    #[inline]
+    pub const fn phase_source(&self) -> PhaseSource {
+        self.phase_source
+    }
+
     /// Uncompensated residual phase error in ms from the most recent clamped peer phase pull.
     #[inline]
     pub const fn residual_phase_err_ms(&self) -> u32 {
@@ -797,17 +959,59 @@ impl RetainedSlotSchedule {
         }
     }
 
-    /// Active frequency trim applied to `CalibratedRc` slot predictions, clamped to
-    /// `±clock_tier.max_ppm()`. Returns `0` for non-`CalibratedRc` tiers.
+    /// Update the local clock tier and worst-case local ppm bound while preserving the
+    /// `|ppm_trim| <= clock_tier.max_ppm()` invariant (`Unknown` clears `ppm_trim` & `freq_ref`).
+    pub fn set_clock_tier(&mut self, clock_tier: ClockQualityTier, local_ppm: u32) {
+        self.clock_tier = clock_tier;
+        self.local_ppm = local_ppm;
+        if !clock_tier.is_known() {
+            self.ppm_trim = None;
+            self.freq_ref = FreqRefState::None;
+            return;
+        }
+        if let Some(trim) = self.ppm_trim {
+            let max_ppm = clock_tier.max_ppm() as i32;
+            self.ppm_trim = Some(trim.clamp(-max_ppm, max_ppm));
+        }
+    }
+
+    /// Reconfigure the nominal slot period. Invalidates any `HigherPeer` frequency reference
+    /// because period-multiple differentiation depends on `period_ms`.
+    pub fn reconfigure_period(&mut self, period_ms: NonZeroU32) {
+        if self.period_ms != period_ms {
+            self.period_ms = period_ms;
+            if matches!(self.freq_ref, FreqRefState::HigherPeer { .. }) {
+                self.freq_ref = FreqRefState::None;
+            }
+        }
+    }
+
+    /// Update the monotonic clock epoch identifier. When the epoch changes, invalidates
+    /// `freq_ref` so timestamps from different epochs are never differentiated.
+    pub fn set_epoch_id(&mut self, epoch_id: u32) {
+        if self.epoch_id != epoch_id {
+            self.epoch_id = epoch_id;
+            self.freq_ref = FreqRefState::None;
+        }
+    }
+
+    /// Update pairwise drift bounds (`local_ppm`, `peer_ppm`, `jitter_floor_ms`).
+    pub fn set_drift_bounds(&mut self, local_ppm: u32, peer_ppm: u32, jitter_floor_ms: u32) {
+        self.local_ppm = local_ppm;
+        self.peer_ppm = peer_ppm;
+        self.jitter_floor_ms = jitter_floor_ms;
+    }
+
+    /// Active frequency trim applied to `CalibratedRc` slot predictions for `(tier, ppm_trim)`.
     #[inline]
-    const fn effective_slot_ppm_trim(&self) -> i32 {
-        let Some(trim) = self.ppm_trim else {
+    const fn effective_slot_ppm_trim_for(tier: ClockQualityTier, ppm_trim: Option<i32>) -> i32 {
+        let Some(trim) = ppm_trim else {
             return 0;
         };
-        if trim == 0 || !matches!(self.clock_tier, ClockQualityTier::CalibratedRc) {
+        if trim == 0 || !matches!(tier, ClockQualityTier::CalibratedRc) {
             return 0;
         }
-        let max_ppm = self.clock_tier.max_ppm() as i32;
+        let max_ppm = tier.max_ppm() as i32;
         if trim > max_ppm {
             max_ppm
         } else if trim < -max_ppm {
@@ -817,6 +1021,13 @@ impl RetainedSlotSchedule {
         }
     }
 
+    /// Active frequency trim applied to `CalibratedRc` slot predictions, clamped to
+    /// `±clock_tier.max_ppm()`. Returns `0` for non-`CalibratedRc` tiers.
+    #[inline]
+    const fn effective_slot_ppm_trim(&self) -> i32 {
+        Self::effective_slot_ppm_trim_for(self.clock_tier, self.ppm_trim)
+    }
+
     /// Predict the local monotonic timestamp of slot `slots_advanced` after `self.phase_ms`.
     ///
     /// For [`ClockQualityTier::CalibratedRc`] schedules, applies the bounded learned
@@ -824,7 +1035,7 @@ impl RetainedSlotSchedule {
     /// compensate their oscillator skew during coasting.
     #[inline]
     pub const fn next_slot_ms(&self, slots_advanced: u64) -> Option<u64> {
-        let Some(nominal_advance) = slots_advanced.checked_mul(self.period_ms as u64) else {
+        let Some(nominal_advance) = slots_advanced.checked_mul(self.period_ms.get() as u64) else {
             return None;
         };
         let trim = self.effective_slot_ppm_trim();
@@ -834,62 +1045,117 @@ impl RetainedSlotSchedule {
         self.phase_ms.checked_add(effective_advance)
     }
 
-    /// Update `self.ppm_trim` with a new bounded frequency sample (3/4 EMA after initial lock).
+    /// Compute the next bounded `ppm_trim` value (3/4 EMA after initial lock) without mutating `self`.
     #[inline]
-    fn update_ppm_trim(&mut self, sample_ppm: i32) {
-        let max_ppm = self.clock_tier.max_ppm() as i32;
+    const fn next_ppm_trim_value(
+        current: Option<i32>,
+        sample_ppm: i32,
+        tier: ClockQualityTier,
+    ) -> Option<i32> {
+        let max_ppm = tier.max_ppm() as i32;
         if max_ppm == 0 {
-            self.ppm_trim = None;
-            return;
+            return None;
         }
-        let clamped = sample_ppm.clamp(-max_ppm, max_ppm);
-        self.ppm_trim = Some(match self.ppm_trim {
+        let clamped = if sample_ppm > max_ppm {
+            max_ppm
+        } else if sample_ppm < -max_ppm {
+            -max_ppm
+        } else {
+            sample_ppm
+        };
+        let next = match current {
             None => clamped,
-            Some(prev) => ((prev * 3 + clamped) / 4).clamp(-max_ppm, max_ppm),
-        });
+            Some(prev) => {
+                let blended = (prev * 3 + clamped) / 4;
+                if blended > max_ppm {
+                    max_ppm
+                } else if blended < -max_ppm {
+                    -max_ppm
+                } else {
+                    blended
+                }
+            }
+        };
+        Some(next)
     }
 
     /// Record an authenticated authoritative anchor beacon timestamp pair
-    /// `(local_rx_ms, anchor_ts_ms)`.
+    /// `(local_rx_ms, anchor_ts_ms)` together with the authoritative slot lattice phase
+    /// `slot_phase_ms` in the current clock epoch.
     ///
-    /// - Updates `self.last_sync_ms = local_rx_ms`, marks [`PhaseSource::AuthoritativeAnchor`],
-    ///   and clears `self.residual_phase_err_ms = 0`.
-    /// - When a prior anchor sample exists with `dt_anchor >= 1_000 ms` and monotonic local/anchor
-    ///   timestamps, learns the bounded integer frequency trim (`ppm_trim`, clamped to
-    ///   `±clock_tier.max_ppm()`) using zero 64-bit division libcalls.
-    /// - Leaves `self.phase_ms` untouched (callers set `phase_ms` to the decoded slot lattice).
-    pub fn observe_anchor_sync(&mut self, local_rx_ms: u64, anchor_ts_ms: u64) -> i32 {
-        self.last_sync_ms = local_rx_ms;
-        self.phase_source = PhaseSource::AuthoritativeAnchor;
-        self.residual_phase_err_ms = 0;
-
-        if self.clock_tier.is_known() {
-            if let FreqRefState::Anchor {
-                local_ms: prev_local,
-                anchor_ms: prev_anchor,
-            } = self.freq_ref
-            {
-                if local_rx_ms > prev_local && anchor_ts_ms > prev_anchor {
-                    let dt_local = local_rx_ms - prev_local;
-                    let dt_anchor = anchor_ts_ms - prev_anchor;
-                    if dt_anchor >= MIN_FREQ_EST_DT_MS {
-                        let sample_ppm = signed_ppm_clamped(
-                            dt_local.abs_diff(dt_anchor),
-                            dt_local >= dt_anchor,
-                            dt_anchor,
-                            self.clock_tier.max_ppm(),
-                        );
-                        self.update_ppm_trim(sample_ppm);
-                    }
+    /// - Rejects stale/backward timestamps (`local_rx_ms < self.last_sync_ms`, or non-increasing
+    ///   anchor reference pair) with [`ScheduleExpired::ClockContinuityLost`] **before** mutating
+    ///   any state.
+    /// - Atomically updates `phase_ms = slot_phase_ms`, `last_sync_ms = local_rx_ms`,
+    ///   `phase_source = PhaseSource::AuthoritativeAnchor`, and clears `residual_phase_err_ms = 0`.
+    /// - When a prior anchor sample exists with `dt_anchor >= 1_000 ms`, learns the bounded
+    ///   integer frequency trim (`ppm_trim`, clamped to `±clock_tier.max_ppm()`) with zero
+    ///   64-bit division libcalls.
+    pub fn observe_anchor_sync(
+        &mut self,
+        local_rx_ms: u64,
+        anchor_ts_ms: u64,
+        slot_phase_ms: u64,
+    ) -> Result<i32, ScheduleExpired> {
+        if local_rx_ms < self.last_sync_ms {
+            return Err(ScheduleExpired::ClockContinuityLost);
+        }
+        if let FreqRefState::Anchor {
+            local_ms: prev_local,
+            anchor_ms: prev_anchor,
+        } = self.freq_ref
+        {
+            if local_rx_ms <= prev_local || anchor_ts_ms <= prev_anchor {
+                return Err(ScheduleExpired::ClockContinuityLost);
+            }
+            if self.clock_tier.is_known() {
+                let dt_local = local_rx_ms - prev_local;
+                let dt_anchor = anchor_ts_ms - prev_anchor;
+                if dt_anchor >= MIN_FREQ_EST_DT_MS {
+                    let sample_ppm = signed_ppm_clamped(
+                        dt_local.abs_diff(dt_anchor),
+                        dt_local >= dt_anchor,
+                        dt_anchor,
+                        self.clock_tier.max_ppm(),
+                    );
+                    self.ppm_trim =
+                        Self::next_ppm_trim_value(self.ppm_trim, sample_ppm, self.clock_tier);
                 }
             }
         }
 
+        self.phase_ms = slot_phase_ms;
+        self.last_sync_ms = local_rx_ms;
+        self.phase_source = PhaseSource::AuthoritativeAnchor;
+        self.residual_phase_err_ms = 0;
         self.freq_ref = FreqRefState::Anchor {
             local_ms: local_rx_ms,
             anchor_ms: anchor_ts_ms,
         };
-        self.ppm_trim()
+        Ok(self.ppm_trim())
+    }
+
+    /// Re-anchor the schedule after a clock epoch discontinuity (e.g. cold boot or reset)
+    /// while preserving any valid `ppm_trim` clamped to the new `clock_tier`.
+    pub fn reanchor_epoch(
+        &mut self,
+        new_epoch_id: u32,
+        local_rx_ms: u64,
+        anchor_ts_ms: u64,
+        slot_phase_ms: u64,
+        clock_tier: ClockQualityTier,
+        local_ppm: u32,
+    ) {
+        self.set_clock_tier(clock_tier, local_ppm);
+        self.epoch_id = new_epoch_id;
+        self.phase_ms = slot_phase_ms;
+        self.last_sync_ms = local_rx_ms;
+        self.phase_source = PhaseSource::AuthoritativeAnchor;
+        self.residual_phase_err_ms = 0;
+        self.freq_ref = FreqRefState::Anchor {
+            local_ms: local_rx_ms,
+            anchor_ms: anchor_ts_ms,
+        };
     }
 
     /// Half-width RX guard window in ms for `elapsed_ms` since `last_sync_ms`:
@@ -923,24 +1189,23 @@ impl RetainedSlotSchedule {
     /// `now_ms` whose widened `[center - guard, center + guard]` window has not already started
     /// (`open_rx_at_ms >= now_ms`) and satisfies `guard <= max_guard_ms`.
     ///
-    /// Computes the exact minimum slot in `O(1)` using the exact integer identity
-    /// `E - ceil(E * S / M) == floor(E * (M - S) / M)` for `E = center - last_sync_ms >= 0`,
-    /// `M = 1_000_000`, `S = local_ppm + peer_ppm`. Fails closed with [`ScheduleExpired`] on
-    /// invalid schedule parameters, backward clock, drift exceeding `max_guard_ms`, or `u64`
-    /// timestamp overflow.
+    /// Every branch routes through [`Self::first_slot_at_or_after`] so
+    /// `Some(win.expected_center_ms) == self.next_slot_ms(win.slots_advanced)` always holds,
+    /// including degenerate `sum_ppm >= PPM_SCALE` schedules with an active `ppm_trim`.
+    /// Fails closed with [`ScheduleExpired`] on invalid schedule parameters, backward clock,
+    /// drift exceeding `max_guard_ms`, or `u64` timestamp overflow.
     pub fn advance_missed_slots(
         &self,
         now_ms: u64,
         max_guard_ms: u64,
     ) -> Result<NextWakeWindow, ScheduleExpired> {
-        if self.period_ms == 0 || !self.clock_tier.is_known() {
+        if !self.clock_tier.is_known() {
             return Err(ScheduleExpired::InvalidSchedule);
         }
         if now_ms < self.last_sync_ms {
             return Err(ScheduleExpired::ClockContinuityLost);
         }
 
-        let period = u64::from(self.period_ms);
         let sum_ppm = self.local_ppm.saturating_add(self.peer_ppm);
         let elapsed_now = now_ms - self.last_sync_ms;
         let base_floor = u64::from(self.jitter_floor_ms) + u64::from(self.residual_phase_err_ms);
@@ -954,34 +1219,21 @@ impl RetainedSlotSchedule {
                 if self.phase_ms > self.last_sync_ms {
                     return Err(ScheduleExpired::GuardBudgetExceeded);
                 }
-                let diff = self.last_sync_ms - self.phase_ms;
-                let (k, rem) = div_rem_u64(diff, period).ok_or(ScheduleExpired::InvalidSchedule)?;
-                if rem != 0 {
+                let (k, center) = self.first_slot_at_or_after(self.last_sync_ms)?;
+                if center != self.last_sync_ms {
                     return Err(ScheduleExpired::GuardBudgetExceeded);
                 }
                 return Ok(NextWakeWindow {
                     slots_advanced: k,
-                    open_rx_at_ms: self.last_sync_ms,
-                    expected_center_ms: self.last_sync_ms,
-                    close_rx_at_ms: self.last_sync_ms,
+                    open_rx_at_ms: center,
+                    expected_center_ms: center,
+                    close_rx_at_ms: center,
                     guard_ms: 0,
                 });
             }
-            // `sum_ppm == PPM_SCALE`, `now_ms == last_sync_ms`, `jitter_floor_ms == 0`:
+            // `sum_ppm == PPM_SCALE`, `now_ms == last_sync_ms`, `base_floor == 0`:
             // every `center >= last_sync_ms` has `guard == center - last_sync_ms` and `open == now_ms`.
-            let k = if self.phase_ms >= self.last_sync_ms {
-                0
-            } else {
-                div_ceil_u64(self.last_sync_ms - self.phase_ms, period)
-                    .ok_or(ScheduleExpired::InvalidSchedule)?
-            };
-            let advance = k
-                .checked_mul(period)
-                .ok_or(ScheduleExpired::TimestampOverflow)?;
-            let center = self
-                .phase_ms
-                .checked_add(advance)
-                .ok_or(ScheduleExpired::TimestampOverflow)?;
+            let (k, center) = self.first_slot_at_or_after(self.last_sync_ms)?;
             let guard = center - self.last_sync_ms;
             if guard > max_guard_ms {
                 return Err(ScheduleExpired::GuardBudgetExceeded);
@@ -1010,23 +1262,7 @@ impl RetainedSlotSchedule {
             .checked_add(e_min)
             .ok_or(ScheduleExpired::TimestampOverflow)?;
 
-        let trim = self.effective_slot_ppm_trim();
-        let (k, center) = if self.phase_ms >= min_center {
-            (0, self.phase_ms)
-        } else if trim == 0 {
-            let k = div_ceil_u64(min_center - self.phase_ms, period)
-                .ok_or(ScheduleExpired::InvalidSchedule)?;
-            let advance = k
-                .checked_mul(period)
-                .ok_or(ScheduleExpired::TimestampOverflow)?;
-            let center = self
-                .phase_ms
-                .checked_add(advance)
-                .ok_or(ScheduleExpired::TimestampOverflow)?;
-            (k, center)
-        } else {
-            self.find_trimmed_slot_at_or_after(min_center, period, trim)?
-        };
+        let (k, center) = self.first_slot_at_or_after(min_center)?;
         let guard = self.guard_ms_at(center - self.last_sync_ms);
         if guard > max_guard_ms {
             return Err(ScheduleExpired::GuardBudgetExceeded);
@@ -1042,6 +1278,24 @@ impl RetainedSlotSchedule {
             close_rx_at_ms,
             guard_ms: guard,
         })
+    }
+
+    /// Find the exact smallest `k >= 0` such that `self.next_slot_ms(k) >= min_center`.
+    fn first_slot_at_or_after(&self, min_center: u64) -> Result<(u64, u64), ScheduleExpired> {
+        if self.phase_ms >= min_center {
+            return Ok((0, self.phase_ms));
+        }
+        let period = u64::from(self.period_ms.get());
+        let trim = self.effective_slot_ppm_trim();
+        if trim == 0 {
+            let k = div_ceil_u64(min_center - self.phase_ms, period)
+                .ok_or(ScheduleExpired::InvalidSchedule)?;
+            let center = self
+                .next_slot_ms(k)
+                .ok_or(ScheduleExpired::TimestampOverflow)?;
+            return Ok((k, center));
+        }
+        self.find_trimmed_slot_at_or_after(min_center, period, trim)
     }
 
     /// Find the exact smallest `k >= 0` such that `self.next_slot_ms(k) >= min_center`
@@ -1061,28 +1315,108 @@ impl RetainedSlotSchedule {
             .next_slot_ms(k)
             .ok_or(ScheduleExpired::TimestampOverflow)?;
         if center < min_center {
-            k = k.checked_add(1).ok_or(ScheduleExpired::TimestampOverflow)?;
-            center = self
-                .next_slot_ms(k)
-                .ok_or(ScheduleExpired::TimestampOverflow)?;
-            if center < min_center {
+            for _ in 0..2 {
                 k = k.checked_add(1).ok_or(ScheduleExpired::TimestampOverflow)?;
                 center = self
                     .next_slot_ms(k)
                     .ok_or(ScheduleExpired::TimestampOverflow)?;
-            }
-        } else if k > 0 {
-            if let Some(prev_c) = self.next_slot_ms(k - 1) {
-                if prev_c >= min_center {
-                    k -= 1;
-                    center = prev_c;
+                if center >= min_center {
+                    break;
                 }
+            }
+        } else {
+            for _ in 0..2 {
+                if k == 0 {
+                    break;
+                }
+                if let Some(prev_c) = self.next_slot_ms(k - 1) {
+                    if prev_c >= min_center {
+                        k -= 1;
+                        center = prev_c;
+                        continue;
+                    }
+                }
+                break;
             }
         }
         if center < min_center {
             return Err(ScheduleExpired::TimestampOverflow);
         }
         Ok((k, center))
+    }
+
+    /// Compute the signed phase error (`peer_slot_ms - predicted_center_ms`) and the nearest
+    /// predicted slot center on the active trimmed lattice.
+    ///
+    /// Returns `None` if computing the nearest trimmed slot center overflows `u64`.
+    fn nearest_slot_innovation(&self, peer_slot_ms: u64) -> Option<(i64, Option<u64>)> {
+        let p = u64::from(self.period_ms.get());
+        let trim = self.effective_slot_ppm_trim();
+        let offset = peer_slot_ms.abs_diff(self.phase_ms);
+        let (d_lo, d_hi) = if trim == 0 {
+            let (k_lo, rem) = div_rem_u64(offset, p)?;
+            let d_lo = k_lo.checked_mul(p)?;
+            let d_hi = d_lo.checked_add(p)?;
+            debug_assert_eq!(offset - d_lo, rem);
+            (d_lo, d_hi)
+        } else {
+            let eff_scale = (PPM_SCALE as i32 + trim) as u32;
+            let nom_est = mul_div_floor_u64_by_u32(offset, PPM_SCALE, eff_scale)?;
+            let mut k_lo = div_floor_u64(nom_est, p)?;
+            let mut d_lo = apply_ppm_trim_ms(k_lo.checked_mul(p)?, trim)?;
+            for _ in 0..2 {
+                if d_lo <= offset || k_lo == 0 {
+                    break;
+                }
+                k_lo -= 1;
+                d_lo = apply_ppm_trim_ms(k_lo.checked_mul(p)?, trim)?;
+            }
+            let mut k_hi = k_lo.checked_add(1)?;
+            let mut d_hi = apply_ppm_trim_ms(k_hi.checked_mul(p)?, trim)?;
+            for _ in 0..2 {
+                if d_hi > offset {
+                    break;
+                }
+                k_lo = k_hi;
+                d_lo = d_hi;
+                k_hi = k_lo.checked_add(1)?;
+                d_hi = apply_ppm_trim_ms(k_hi.checked_mul(p)?, trim)?;
+            }
+            (d_lo, d_hi)
+        };
+
+        let err_lo = offset - d_lo;
+        let err_hi = d_hi - offset;
+        if peer_slot_ms >= self.phase_ms {
+            if err_lo <= err_hi {
+                Some((i64::try_from(err_lo).ok()?, Some(self.phase_ms + d_lo)))
+            } else {
+                let err_neg = i64::try_from(err_hi).ok()?.checked_neg()?;
+                Some((err_neg, self.phase_ms.checked_add(d_hi)))
+            }
+        } else if err_lo <= err_hi {
+            let err_neg = i64::try_from(err_lo).ok()?.checked_neg()?;
+            Some((err_neg, Some(self.phase_ms - d_lo)))
+        } else {
+            Some((i64::try_from(err_hi).ok()?, self.phase_ms.checked_sub(d_hi)))
+        }
+    }
+
+    /// Checked lattice-preserving phase shift by `step` ms. Returns `None` on `u64` overflow.
+    #[inline]
+    fn checked_shift_phase_ms(base: u64, step: i64, period: u64) -> Option<u64> {
+        if step >= 0 {
+            return base.checked_add(step as u64);
+        }
+        let sub = step.unsigned_abs();
+        if base >= sub {
+            return Some(base - sub);
+        }
+        // Shift forward by the minimal multiple of `period` so the lattice moves by exact `step (mod period)`.
+        let deficit = sub - base;
+        let periods = div_ceil_u64(deficit, period)?;
+        let lift = periods.checked_mul(period)?;
+        base.checked_add(lift)?.checked_sub(sub)
     }
 
     /// Validate a [`Clock`] wake sample against `self.epoch_id` and advance to the first usable
@@ -1119,57 +1453,42 @@ impl RetainedSlotSchedule {
         self.advance_missed_slots(now_ms, max_guard_ms)
     }
 
-    /// Apply a bounded clock-tier phase pull from a received peer frame.
+    /// Apply a bounded clock-tier phase pull from a received peer frame identified by `peer_id`.
     ///
-    /// - Ignores samples when `period_ms == 0`, either local or peer tier is
-    ///   [`ClockQualityTier::Unknown`], or `peer_tier < self.clock_tier` (e.g. `Xtal32k`
-    ///   ignores `CalibratedRc` and `UncalibratedRc`) without mutating `self`.
-    /// - Averages half the signed phase error for equal tiers (`peer_tier == self.clock_tier`),
-    ///   or pulls full error for strictly higher tiers (`peer_tier > self.clock_tier`), clamped
-    ///   to `±max_step_ms`.
-    /// - Preserves `self.last_sync_ms` (a clamped or averaged peer phase trim never resets the
-    ///   coasting drift horizon or collapses the next slot's guard window) and always records
-    ///   [`PhaseSource::PeerCoasting`] (never [`PhaseSource::AuthoritativeAnchor`]).
-    /// - Preserves exact periodic lattice congruence modulo `period_ms` even when `phase_ms`
-    ///   is near `0` and `applied_step_ms < 0`.
+    /// - Rejects invalid/underflowing timestamps ([`PhasePullOutcome::InvalidTimestamp`]), stale
+    ///   timestamps (`< last_sync_ms` or `<= last_freq_ref_ms`, [`PhasePullOutcome::StaleTimestamp`]),
+    ///   lower/unknown tiers ([`PhasePullOutcome::IgnoredLowerTier`]), and `u64` phase overflow
+    ///   ([`PhasePullOutcome::TimestampOverflow`]) **before** mutating any state.
+    /// - Computes the phase innovation against the active **trimmed** slot lattice
+    ///   ([`Self::next_slot_ms`]) and rebases `phase_ms` to the updated observed slot whenever
+    ///   the effective frequency trim changes, preventing double-counting of learned skew.
+    /// - Learns bounded `ppm_trim` only from consecutive strictly higher-tier chirps from the
+    ///   **same** `peer_id` whose worst-case accumulated drift stays strictly below `period_ms / 4`
+    ///   (eliminating missed-period aliasing).
+    /// - Preserves `self.last_sync_ms` and always marks [`PhaseSource::PeerCoasting`].
     pub fn resync_from_peer_sample(
         &mut self,
+        peer_id: NonZeroU32,
         rx_done_ms: u64,
         frame_toa_ms: u32,
         subslot_offset_ms: u32,
         peer_tier: ClockQualityTier,
         max_step_ms: u32,
     ) -> PhasePullOutcome {
-        if self.period_ms == 0
-            || !self.clock_tier.is_known()
-            || !peer_tier.is_known()
-            || peer_tier < self.clock_tier
-        {
+        if !self.clock_tier.is_known() || !peer_tier.is_known() || peer_tier < self.clock_tier {
             return PhasePullOutcome::IgnoredLowerTier;
         }
-
-        let peer_slot_ms = rx_done_ms
-            .saturating_sub(u64::from(frame_toa_ms))
-            .saturating_sub(u64::from(subslot_offset_ms));
-        let p = u64::from(self.period_ms);
-        let half_p = p >> 1;
-
-        let raw_error: i64 = if peer_slot_ms >= self.phase_ms {
-            let (_, rem) = div_rem_u64(peer_slot_ms - self.phase_ms, p).unwrap_or((0, 0));
-            if rem <= half_p {
-                rem as i64
-            } else {
-                -((p - rem) as i64)
-            }
-        } else {
-            let (_, rem) = div_rem_u64(self.phase_ms - peer_slot_ms, p).unwrap_or((0, 0));
-            if rem <= half_p {
-                -(rem as i64)
-            } else {
-                (p - rem) as i64
-            }
+        let total_offset_ms = u64::from(frame_toa_ms) + u64::from(subslot_offset_ms);
+        let Some(peer_slot_ms) = rx_done_ms.checked_sub(total_offset_ms) else {
+            return PhasePullOutcome::InvalidTimestamp;
         };
+        if peer_slot_ms < self.last_sync_ms || self.is_stale_peer_ref(peer_slot_ms) {
+            return PhasePullOutcome::StaleTimestamp;
+        }
 
+        let Some((raw_error, predicted_center)) = self.nearest_slot_innovation(peer_slot_ms) else {
+            return PhasePullOutcome::TimestampOverflow;
+        };
         let target_step = if peer_tier == self.clock_tier {
             raw_error / 2
         } else {
@@ -1181,38 +1500,83 @@ impl RetainedSlotSchedule {
             .abs_diff(applied_step_ms)
             .min(u64::from(u32::MAX)) as u32;
 
-        self.phase_ms = if applied_step_ms >= 0 {
-            self.phase_ms.saturating_add(applied_step_ms as u64)
+        let p = u64::from(self.period_ms.get());
+        let old_eff_trim = self.effective_slot_ppm_trim();
+        let (next_ppm_trim, next_freq_ref) =
+            self.compute_peer_freq_update(peer_id, peer_slot_ms, peer_tier, p);
+        let new_eff_trim = Self::effective_slot_ppm_trim_for(self.clock_tier, next_ppm_trim);
+
+        let base_phase = if new_eff_trim != old_eff_trim {
+            let Some(pred) = predicted_center else {
+                return PhasePullOutcome::TimestampOverflow;
+            };
+            pred
         } else {
-            let sub = applied_step_ms.unsigned_abs();
-            if self.phase_ms >= sub {
-                self.phase_ms - sub
-            } else {
-                // Shift forward by the minimal multiple of `p` so the lattice moves by exact `applied_step_ms (mod p)`.
-                let deficit = sub - self.phase_ms;
-                let periods = div_ceil_u64(deficit, p).unwrap_or(1);
-                let lift = periods.saturating_mul(p);
-                self.phase_ms.saturating_add(lift).saturating_sub(sub)
-            }
+            self.phase_ms
         };
+        let Some(new_phase_ms) = Self::checked_shift_phase_ms(base_phase, applied_step_ms, p)
+        else {
+            return PhasePullOutcome::TimestampOverflow;
+        };
+
+        self.phase_ms = new_phase_ms;
         self.phase_source = PhaseSource::PeerCoasting;
         self.residual_phase_err_ms = residual_error_ms;
+        self.ppm_trim = next_ppm_trim;
+        self.freq_ref = next_freq_ref;
 
-        // Learn bounded integer frequency trim from consecutive strictly higher-tier peer chirps
-        // (`peer_tier > self.clock_tier`) using period-multiple differentiation (independent of
-        // `max_step_ms` clamping). Equal/lower-tier peers never train `ppm_trim`.
-        if peer_tier.dominates(self.clock_tier) {
-            if let FreqRefState::HigherPeer {
+        PhasePullOutcome::Applied {
+            applied_step_ms,
+            residual_error_ms,
+            source: PhaseSource::PeerCoasting,
+        }
+    }
+
+    #[inline]
+    const fn is_stale_peer_ref(&self, peer_slot_ms: u64) -> bool {
+        match self.freq_ref {
+            FreqRefState::None => false,
+            FreqRefState::Anchor { local_ms, .. } => peer_slot_ms <= local_ms,
+            FreqRefState::HigherPeer {
                 peer_slot_ms: prev_slot_ms,
-            } = self.freq_ref
-            {
-                if peer_slot_ms > prev_slot_ms {
-                    let dt_local = peer_slot_ms - prev_slot_ms;
-                    let (_, rem) = div_rem_u64(dt_local, p).unwrap_or((0, 0));
+                ..
+            } => peer_slot_ms <= prev_slot_ms,
+        }
+    }
+
+    /// Compute candidate `(next_ppm_trim, next_freq_ref)` for a peer chirp without mutating `self`.
+    fn compute_peer_freq_update(
+        &self,
+        peer_id: NonZeroU32,
+        peer_slot_ms: u64,
+        peer_tier: ClockQualityTier,
+        period: u64,
+    ) -> (Option<i32>, FreqRefState) {
+        if !peer_tier.dominates(self.clock_tier) {
+            return (self.ppm_trim, self.freq_ref);
+        }
+        let mut next_ppm_trim = self.ppm_trim;
+        if let FreqRefState::HigherPeer {
+            peer_id: prev_peer_id,
+            peer_slot_ms: prev_slot_ms,
+        } = self.freq_ref
+        {
+            if prev_peer_id == peer_id && peer_slot_ms > prev_slot_ms {
+                let dt_local = peer_slot_ms - prev_slot_ms;
+                let worst_ppm = self
+                    .clock_tier
+                    .max_ppm()
+                    .saturating_add(peer_tier.max_ppm());
+                let max_drift_ms = mul_ppm_ceil_u64(dt_local, worst_ppm);
+                // Reject frequency learning whenever worst-case drift reaches `period / 4`
+                // so nearest-period reconstruction can never alias across missed slots.
+                if max_drift_ms < (period >> 2) {
+                    let half_p = period >> 1;
+                    let (_, rem) = div_rem_u64(dt_local, period).unwrap_or((0, 0));
                     let (err_abs, positive, dt_true) = if rem <= half_p {
                         (rem, true, dt_local - rem)
                     } else {
-                        let neg = p - rem;
+                        let neg = period - rem;
                         (neg, false, dt_local.saturating_add(neg))
                     };
                     if dt_true >= MIN_FREQ_EST_DT_MS {
@@ -1222,18 +1586,19 @@ impl RetainedSlotSchedule {
                             dt_true,
                             self.clock_tier.max_ppm(),
                         );
-                        self.update_ppm_trim(sample_ppm);
+                        next_ppm_trim =
+                            Self::next_ppm_trim_value(self.ppm_trim, sample_ppm, self.clock_tier);
                     }
                 }
             }
-            self.freq_ref = FreqRefState::HigherPeer { peer_slot_ms };
         }
-
-        PhasePullOutcome::Applied {
-            applied_step_ms,
-            residual_error_ms,
-            source: PhaseSource::PeerCoasting,
-        }
+        (
+            next_ppm_trim,
+            FreqRefState::HigherPeer {
+                peer_id,
+                peer_slot_ms,
+            },
+        )
     }
 }
 
@@ -1248,7 +1613,7 @@ impl RtcStorable for RetainedSlotSchedule {
             0 => self.epoch_id,
             1 => self.phase_ms as u32,
             2 => (self.phase_ms >> 32) as u32,
-            3 => self.period_ms,
+            3 => self.period_ms.get(),
             4 => self.last_sync_ms as u32,
             5 => (self.last_sync_ms >> 32) as u32,
             6 => self.local_ppm,
@@ -1270,16 +1635,17 @@ impl RtcStorable for RetainedSlotSchedule {
             12 => match self.freq_ref {
                 FreqRefState::None => 0,
                 FreqRefState::Anchor { local_ms, .. } => local_ms as u32,
-                FreqRefState::HigherPeer { peer_slot_ms } => peer_slot_ms as u32,
+                FreqRefState::HigherPeer { peer_slot_ms, .. } => peer_slot_ms as u32,
             },
             13 => match self.freq_ref {
                 FreqRefState::None => 0,
                 FreqRefState::Anchor { local_ms, .. } => (local_ms >> 32) as u32,
-                FreqRefState::HigherPeer { peer_slot_ms } => (peer_slot_ms >> 32) as u32,
+                FreqRefState::HigherPeer { peer_slot_ms, .. } => (peer_slot_ms >> 32) as u32,
             },
             14 => match self.freq_ref {
                 FreqRefState::Anchor { anchor_ms, .. } => anchor_ms as u32,
-                FreqRefState::None | FreqRefState::HigherPeer { .. } => 0,
+                FreqRefState::HigherPeer { peer_id, .. } => peer_id.get(),
+                FreqRefState::None => 0,
             },
             15 => match self.freq_ref {
                 FreqRefState::Anchor { anchor_ms, .. } => (anchor_ms >> 32) as u32,
@@ -1292,10 +1658,9 @@ impl RtcStorable for RetainedSlotSchedule {
     fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
         let epoch_id = read_word(0);
         let phase_ms = u64::from(read_word(1)) | (u64::from(read_word(2)) << 32);
-        let period_ms = read_word(3);
-        if period_ms == 0 {
+        let Some(period_ms) = NonZeroU32::new(read_word(3)) else {
             return Err(RetentionError::InvalidPayload);
-        }
+        };
         let last_sync_ms = u64::from(read_word(4)) | (u64::from(read_word(5)) << 32);
         let local_ppm = read_word(6);
         let peer_ppm = read_word(7);
@@ -1304,7 +1669,8 @@ impl RtcStorable for RetainedSlotSchedule {
         let residual_phase_err_ms = read_word(10);
         let ppm_trim_raw = read_word(11) as i32;
         let ref_local_ms = u64::from(read_word(12)) | (u64::from(read_word(13)) << 32);
-        let ref_remote_ms = u64::from(read_word(14)) | (u64::from(read_word(15)) << 32);
+        let ref_word_14 = read_word(14);
+        let ref_word_15 = read_word(15);
         if (flags >> 19) != 0 {
             return Err(RetentionError::InvalidPayload);
         }
@@ -1316,20 +1682,24 @@ impl RtcStorable for RetainedSlotSchedule {
         };
         let freq_ref = match (flags >> 16) & 0x03 {
             0 => {
-                if ref_local_ms != 0 || ref_remote_ms != 0 {
+                if ref_local_ms != 0 || ref_word_14 != 0 || ref_word_15 != 0 {
                     return Err(RetentionError::InvalidPayload);
                 }
                 FreqRefState::None
             }
             1 => FreqRefState::Anchor {
                 local_ms: ref_local_ms,
-                anchor_ms: ref_remote_ms,
+                anchor_ms: u64::from(ref_word_14) | (u64::from(ref_word_15) << 32),
             },
             2 => {
-                if ref_remote_ms != 0 {
+                if ref_word_15 != 0 {
                     return Err(RetentionError::InvalidPayload);
                 }
+                let Some(peer_id) = NonZeroU32::new(ref_word_14) else {
+                    return Err(RetentionError::InvalidPayload);
+                };
                 FreqRefState::HigherPeer {
+                    peer_id,
                     peer_slot_ms: ref_local_ms,
                 }
             }
