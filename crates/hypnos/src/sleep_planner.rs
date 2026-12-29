@@ -148,8 +148,24 @@ pub struct ExpanderHoldPin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepPinPlanError {
     DuplicateMcuPin(u8),
-    DuplicateExpanderPin { expander: u8, bit: u8 },
-    InvalidExpanderPin { expander: u8, bit: u8 },
+    DuplicateExpanderPin {
+        expander: u8,
+        bit: u8,
+    },
+    InvalidExpanderPin {
+        expander: u8,
+        bit: u8,
+    },
+    /// A power-latch pin was `PIN_UNUSED` (`255`), which would authorize an
+    /// unwakeable / un-holdable power-latch shutdown.
+    InvalidLatchPin(u8),
+    /// External I/O expander outputs cannot be released to High-Z via
+    /// [`OutputSleepPolicy::ReleaseHiZ`] because [`ExpanderHoldPin`] models
+    /// driven output levels only.
+    UnsupportedExpanderHiZ {
+        expander: u8,
+        bit: u8,
+    },
     DeclarationTableFull,
     SleepHoldCapacityExceeded,
     WakeInputCapacityExceeded,
@@ -189,10 +205,12 @@ enum DeclKind {
 /// Private representation ensures input/HiZ pins can never carry an
 /// [`OutputSleepPolicy`] and output pins can never carry a raw `high: bool`.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use hypnos::sleep_planner::PinDeclaration;
-/// // Cannot forge an inconsistent PinDeclaration directly:
-/// let _ = PinDeclaration { kind: () };
+/// use miser::pins::PinNumber;
+/// let decl = PinDeclaration::mcu_hiz(PinNumber::new(1).unwrap());
+/// // Private `kind` field prevents inspecting or forging an inconsistent declaration:
+/// let _ = decl.kind;
 /// ```
 ///
 /// Compiling twin:
@@ -441,7 +459,8 @@ impl<const N: usize> SleepPinPlanner<N> {
         Ok(())
     }
 
-    /// Register a board power-latch topology, rejecting duplicate MCU pin claims atomically.
+    /// Register a board power-latch topology, rejecting `PIN_UNUSED` (`255`)
+    /// and duplicate MCU pin claims atomically.
     pub fn set_power_latch(&mut self, latch: PowerLatchMode) -> Result<(), SleepPinPlanError> {
         match latch {
             PowerLatchMode::None => {
@@ -452,17 +471,27 @@ impl<const N: usize> SleepPinPlanner<N> {
                 enable_pin,
                 button_pin,
             } => {
-                if self.mcu_reserved.contains(enable_pin) {
+                let Some(enable) = PinNumber::new(enable_pin) else {
+                    return Err(SleepPinPlanError::InvalidLatchPin(enable_pin));
+                };
+                if self.mcu_reserved.contains_pin(enable) {
                     return Err(SleepPinPlanError::DuplicateMcuPin(enable_pin));
                 }
-                if let Some(btn) = button_pin {
-                    if btn == enable_pin || self.mcu_reserved.contains(btn) {
-                        return Err(SleepPinPlanError::DuplicateMcuPin(btn));
+                let validated_btn = match button_pin {
+                    Some(btn_raw) => {
+                        let Some(btn) = PinNumber::new(btn_raw) else {
+                            return Err(SleepPinPlanError::InvalidLatchPin(btn_raw));
+                        };
+                        if btn == enable || self.mcu_reserved.contains_pin(btn) {
+                            return Err(SleepPinPlanError::DuplicateMcuPin(btn_raw));
+                        }
+                        Some(btn)
                     }
-                }
-                let _ = self.mcu_reserved.reserve(enable_pin);
-                if let Some(btn) = button_pin {
-                    let _ = self.mcu_reserved.reserve(btn);
+                    None => None,
+                };
+                let _ = self.mcu_reserved.reserve_pin(Some(enable));
+                if let Some(btn) = validated_btn {
+                    let _ = self.mcu_reserved.reserve_pin(Some(btn));
                 }
                 self.power_latch = latch;
                 Ok(())
@@ -471,14 +500,20 @@ impl<const N: usize> SleepPinPlanner<N> {
                 data_pin,
                 clock_pin,
             } => {
-                if self.mcu_reserved.contains(data_pin) {
+                let Some(data) = PinNumber::new(data_pin) else {
+                    return Err(SleepPinPlanError::InvalidLatchPin(data_pin));
+                };
+                let Some(clock) = PinNumber::new(clock_pin) else {
+                    return Err(SleepPinPlanError::InvalidLatchPin(clock_pin));
+                };
+                if self.mcu_reserved.contains_pin(data) {
                     return Err(SleepPinPlanError::DuplicateMcuPin(data_pin));
                 }
-                if clock_pin == data_pin || self.mcu_reserved.contains(clock_pin) {
+                if clock == data || self.mcu_reserved.contains_pin(clock) {
                     return Err(SleepPinPlanError::DuplicateMcuPin(clock_pin));
                 }
-                let _ = self.mcu_reserved.reserve(data_pin);
-                let _ = self.mcu_reserved.reserve(clock_pin);
+                let _ = self.mcu_reserved.reserve_pin(Some(data));
+                let _ = self.mcu_reserved.reserve_pin(Some(clock));
                 self.power_latch = latch;
                 Ok(())
             }
@@ -486,7 +521,7 @@ impl<const N: usize> SleepPinPlanner<N> {
     }
 
     /// Add one [`PinDeclaration`]. Fails closed without mutating `self` on duplicate
-    /// pin, invalid expander index, or capacity exhaustion.
+    /// pin, invalid expander index, unsupported expander Hi-Z policy, or capacity exhaustion.
     pub fn declare(&mut self, decl: PinDeclaration) -> Result<(), SleepPinPlanError> {
         if self.len >= N {
             return Err(SleepPinPlanError::DeclarationTableFull);
@@ -501,9 +536,17 @@ impl<const N: usize> SleepPinPlanner<N> {
                 }
                 let _ = self.mcu_reserved.reserve_pin(Some(pin));
             }
-            DeclKind::ExpanderOutput { expander, bit, .. } => {
+            DeclKind::ExpanderOutput {
+                expander,
+                bit,
+                policy,
+                ..
+            } => {
                 if expander >= MAX_EXPANDERS || bit >= MAX_EXPANDER_BITS {
                     return Err(SleepPinPlanError::InvalidExpanderPin { expander, bit });
+                }
+                if matches!(policy, OutputSleepPolicy::ReleaseHiZ) {
+                    return Err(SleepPinPlanError::UnsupportedExpanderHiZ { expander, bit });
                 }
                 let mask = 1u16 << bit;
                 if (self.expander_reserved[expander as usize] & mask) != 0 {
@@ -580,18 +623,19 @@ impl<const N: usize> SleepPinPlanner<N> {
                     active_high,
                     policy,
                 } => {
-                    if let Some(asserted) = resolve_policy_asserted(policy, active_leases) {
-                        let idx = expander_hold_count as usize;
-                        if idx >= MAX_EXPANDER_HOLD_PINS {
-                            return Err(SleepPinPlanError::ExpanderHoldCapacityExceeded);
-                        }
-                        expander_holds[idx] = Some(ExpanderHoldPin {
-                            expander,
-                            bit,
-                            high: physical_level(active_high, asserted),
-                        });
-                        expander_hold_count += 1;
+                    let Some(asserted) = resolve_policy_asserted(policy, active_leases) else {
+                        return Err(SleepPinPlanError::UnsupportedExpanderHiZ { expander, bit });
+                    };
+                    let idx = expander_hold_count as usize;
+                    if idx >= MAX_EXPANDER_HOLD_PINS {
+                        return Err(SleepPinPlanError::ExpanderHoldCapacityExceeded);
                     }
+                    expander_holds[idx] = Some(ExpanderHoldPin {
+                        expander,
+                        bit,
+                        high: physical_level(active_high, asserted),
+                    });
+                    expander_hold_count += 1;
                 }
             }
             i += 1;

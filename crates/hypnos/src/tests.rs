@@ -1301,6 +1301,43 @@ fn sleep_pin_planner_prevents_button_contention_fet_glitch_and_vrtc_wipe() {
         Err(SleepPinPlanError::DuplicateMcuPin(21))
     );
 
+    // Invalid PIN_UNUSED power-latch pins rejected fail-closed.
+    assert_eq!(
+        planner.set_power_latch(miser::sleep_plan::PowerLatchMode::HoldPin {
+            enable_pin: miser::pins::PIN_UNUSED,
+            button_pin: None,
+        }),
+        Err(SleepPinPlanError::InvalidLatchPin(miser::pins::PIN_UNUSED))
+    );
+    assert_eq!(
+        planner.set_power_latch(miser::sleep_plan::PowerLatchMode::HoldPin {
+            enable_pin: 30,
+            button_pin: Some(miser::pins::PIN_UNUSED),
+        }),
+        Err(SleepPinPlanError::InvalidLatchPin(miser::pins::PIN_UNUSED))
+    );
+    assert_eq!(
+        planner.set_power_latch(miser::sleep_plan::PowerLatchMode::Dff {
+            data_pin: 30,
+            clock_pin: miser::pins::PIN_UNUSED,
+        }),
+        Err(SleepPinPlanError::InvalidLatchPin(miser::pins::PIN_UNUSED))
+    );
+
+    // ExpanderOutput with ReleaseHiZ is rejected instead of silently disappearing.
+    assert_eq!(
+        planner.declare(PinDeclaration::expander_output(
+            0,
+            2,
+            false,
+            OutputSleepPolicy::ReleaseHiZ,
+        )),
+        Err(SleepPinPlanError::UnsupportedExpanderHiZ {
+            expander: 0,
+            bit: 2,
+        })
+    );
+
     // Without GNSS lease: P0.14 active-low FET deasserts HIGH, P0.08 VRTC deasserts LOW,
     // GPIO21 is an input pull-up wake (never in sleep_holds), expander active-low CS deasserts HIGH.
     let unleased = planner.build(LeaseMask::EMPTY).unwrap();
@@ -1340,12 +1377,15 @@ fn expander_shadow_and_shared_spi_cs_guard_mutual_exclusion_and_fault_recovery()
 
     struct MockI2c {
         ports: [u8; 2],
-        fail: bool,
+        fail_on_call: Option<usize>,
+        calls: usize,
     }
     impl ExpanderBus for MockI2c {
         type Error = &'static str;
         fn write_port(&mut self, port: usize, value: u8) -> Result<(), Self::Error> {
-            if self.fail {
+            let idx = self.calls;
+            self.calls += 1;
+            if self.fail_on_call == Some(idx) {
                 return Err("i2c-nack");
             }
             self.ports[port] = value;
@@ -1358,57 +1398,87 @@ fn expander_shadow_and_shared_spi_cs_guard_mutual_exclusion_and_fault_recovery()
     let backlight = ExpanderPin::new(1, 0).unwrap();
     let cs_mask = [ex_lora_cs.mask() | ex_lcd_cs.mask(), 0];
 
-    let mut bus = MockI2c {
+    // Calls: 0,1 = init; 2 = set_pin(true); 3 = set_pin(false, FAIL);
+    //        4 = acquire_cs(lora); 5 = release(lora, ok).
+    let bus = MockI2c {
         ports: [0, 0],
-        fail: false,
+        fail_on_call: Some(3),
+        calls: 0,
     };
-    let mut shadow = ExpanderShadow::init(&mut bus, [0, 0], cs_mask).unwrap();
-    assert_eq!(bus.ports[0], cs_mask[0]);
+    let mut shadow = ExpanderShadow::init(bus, [0, 0], cs_mask).unwrap();
+    assert_eq!(shadow.bus().ports[0], cs_mask[0]);
     assert_eq!(shadow.shadow_port(0), Some(cs_mask[0]));
 
     // Cannot twiddle CS pins via set_pin.
     assert_eq!(
-        shadow.set_pin(&mut bus, ex_lora_cs, false),
+        shadow.set_pin(ex_lora_cs, false),
         Err(ExpanderError::CsPinRequiresGuard)
     );
 
     // Non-CS pin works and rolls back on I2C error.
-    shadow.set_pin(&mut bus, backlight, true).unwrap();
-    assert_eq!(bus.ports[1], 1);
-    bus.fail = true;
+    shadow.set_pin(backlight, true).unwrap();
+    assert_eq!(shadow.bus().ports[1], 1);
     assert_eq!(
-        shadow.set_pin(&mut bus, backlight, false),
+        shadow.set_pin(backlight, false),
         Err(ExpanderError::Bus("i2c-nack"))
     );
     assert_eq!(shadow.shadow_port(1), Some(1));
-    assert_eq!(bus.ports[1], 1);
+    assert_eq!(shadow.bus().ports[1], 1);
 
-    // Acquire LoRa CS, fail release -> ReleaseFault blocks LCD CS until recovery.
-    bus.fail = false;
+    // Ambiguous acquire_cs I2C failure latches BusFault and blocks BOTH acquire_cs and set_pin.
+    let acq_fail_bus = MockI2c {
+        ports: [0, 0],
+        fail_on_call: Some(2), // 0,1 = init; 2 = acquire_cs(lora) fails
+        calls: 0,
+    };
+    let mut acq_shadow = ExpanderShadow::init(acq_fail_bus, [0, 0], cs_mask).unwrap();
     let mut spi = 0u32;
-    let mut g = shadow.acquire_cs(&mut bus, &mut spi, ex_lora_cs).unwrap();
-    *g.spi_mut() += 1;
-    assert_eq!(bus.ports[0] & ex_lora_cs.mask(), 0);
-    assert_ne!(bus.ports[0] & ex_lcd_cs.mask(), 0);
-
-    bus.fail = true;
-    assert_eq!(g.release(&mut bus), Err("i2c-nack"));
-    assert!(shadow.is_faulted());
-    assert_eq!(shadow.shadow_port(0), Some(bus.ports[0]));
-
-    bus.fail = false;
     assert!(matches!(
-        shadow.acquire_cs(&mut bus, &mut spi, ex_lcd_cs),
+        acq_shadow.acquire_cs(&mut spi, ex_lora_cs),
+        Err(CsError::Bus("i2c-nack"))
+    ));
+    assert!(acq_shadow.is_faulted());
+    assert!(matches!(
+        acq_shadow.acquire_cs(&mut spi, ex_lcd_cs),
         Err(CsError::BusFaulted)
     ));
-    shadow.recover_all_cs_high(&mut bus).unwrap();
-    assert!(!shadow.is_faulted());
-    assert_eq!(bus.ports[0] & cs_mask[0], cs_mask[0]);
+    assert_eq!(
+        acq_shadow.set_pin(backlight, true),
+        Err(ExpanderError::BusFaulted)
+    );
+    acq_shadow.recover_all_cs_high().unwrap();
+    assert!(!acq_shadow.is_faulted());
+    assert_eq!(acq_shadow.bus().ports[0] & cs_mask[0], cs_mask[0]);
+
+    // Acquire LoRa CS, fail release -> BusFault blocks LCD CS & set_pin until recovery.
+    let rel_fail_bus = MockI2c {
+        ports: [0, 0],
+        fail_on_call: Some(3), // 0,1 = init; 2 = acquire_cs; 3 = release fails
+        calls: 0,
+    };
+    let mut rel_shadow = ExpanderShadow::init(rel_fail_bus, [0, 0], cs_mask).unwrap();
+    let mut g = rel_shadow.acquire_cs(&mut spi, ex_lora_cs).unwrap();
+    *g.spi_mut() += 1;
+    assert_eq!(g.release(), Err("i2c-nack"));
+    assert!(rel_shadow.is_faulted());
+    assert_eq!(rel_shadow.shadow_port(0), Some(rel_shadow.bus().ports[0]));
+
+    assert!(matches!(
+        rel_shadow.acquire_cs(&mut spi, ex_lcd_cs),
+        Err(CsError::BusFaulted)
+    ));
+    assert_eq!(
+        rel_shadow.set_pin(backlight, true),
+        Err(ExpanderError::BusFaulted)
+    );
+    rel_shadow.recover_all_cs_high().unwrap();
+    assert!(!rel_shadow.is_faulted());
+    assert_eq!(rel_shadow.bus().ports[0] & cs_mask[0], cs_mask[0]);
 
     // Now LCD CS can be acquired and released cleanly.
-    let g2 = shadow.acquire_cs(&mut bus, &mut spi, ex_lcd_cs).unwrap();
-    g2.release(&mut bus).unwrap();
-    assert_eq!(bus.ports[0] & cs_mask[0], cs_mask[0]);
+    let g2 = rel_shadow.acquire_cs(&mut spi, ex_lcd_cs).unwrap();
+    g2.release().unwrap();
+    assert_eq!(rel_shadow.bus().ports[0] & cs_mask[0], cs_mask[0]);
 }
 
 #[test]
@@ -1425,8 +1495,7 @@ fn shared_spi_cs_guard_drop_without_release_trips_linear_bomb() {
         }
     }
     let cs = ExpanderPin::new(0, 0).unwrap();
-    let mut bus = OkBus([0]);
     let mut spi = ();
-    let mut shadow = ExpanderShadow::init(&mut bus, [0], [cs.mask()]).unwrap();
-    let _leaked = shadow.acquire_cs(&mut bus, &mut spi, cs).unwrap();
+    let mut shadow = ExpanderShadow::init(OkBus([0]), [0], [cs.mask()]).unwrap();
+    let _leaked = shadow.acquire_cs(&mut spi, cs).unwrap();
 }

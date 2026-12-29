@@ -2114,6 +2114,17 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
         },
         HealthTestConfig::NIST_NON_BINARY_DEFAULT,
     );
+    // fill_bytes() MUST fail closed and scrub dest before startup test passes.
+    let mut pre_buf = [0xAAu8; 4];
+    assert_eq!(
+        healthy_rng.fill_bytes(&mut pre_buf),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::StartupTestNotRun
+        ))
+    );
+    assert_eq!(pre_buf, [0, 0, 0, 0]);
+    assert!(!healthy_rng.is_startup_passed());
+
     assert_eq!(
         healthy_rng.run_startup_test_samples(0),
         Err(EntropyError::HealthFault(
@@ -2126,10 +2137,30 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
             EntropyHealthError::InsufficientStartupSamples
         ))
     );
+    assert_eq!(
+        healthy_rng.run_startup_test_samples(1023),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::InsufficientStartupSamples
+        ))
+    );
+    assert!(!healthy_rng.is_startup_passed());
     healthy_rng.run_startup_test().unwrap();
+    assert!(healthy_rng.is_startup_passed());
     let mut buf = [0u8; 4];
     healthy_rng.fill_bytes(&mut buf).unwrap();
     assert_eq!(buf, [1, 2, 3, 4]);
+
+    // reset_health() must require a fresh startup test before fill_bytes() succeeds again.
+    healthy_rng.reset_health();
+    assert!(!healthy_rng.is_startup_passed());
+    let mut post_reset = [0xBBu8; 4];
+    assert_eq!(
+        healthy_rng.fill_bytes(&mut post_reset),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::StartupTestNotRun
+        ))
+    );
+    assert_eq!(post_reset, [0, 0, 0, 0]);
 
     let mut stuck_rng = HealthCheckedEntropy::new(
         SeqTrng {
@@ -2139,11 +2170,18 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
         },
         cfg,
     );
+    assert_eq!(
+        stuck_rng.run_startup_test(),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::RepetitionCountExceeded
+        ))
+    );
+    assert!(!stuck_rng.is_startup_passed());
     let mut out = [0xFFu8; 4];
     assert_eq!(
         stuck_rng.fill_bytes(&mut out),
         Err(EntropyError::HealthFault(
-            EntropyHealthError::RepetitionCountExceeded
+            EntropyHealthError::StartupTestNotRun
         ))
     );
     assert_eq!(out, [0, 0, 0, 0]);
@@ -2156,10 +2194,16 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
         },
         cfg,
     );
+    assert_eq!(
+        err_rng.run_startup_test(),
+        Err(EntropyError::Source("trng-bus-err"))
+    );
     let mut out2 = [0xFFu8; 4];
     assert_eq!(
         err_rng.fill_bytes(&mut out2),
-        Err(EntropyError::Source("trng-bus-err"))
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::StartupTestNotRun
+        ))
     );
     assert_eq!(out2, [0, 0, 0, 0]);
 

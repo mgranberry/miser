@@ -5,9 +5,11 @@
 use crate::crypto::{
     CryptoSelfTest, EntropyError, EntropyHealthError, EntropySource, HealthCheckedEntropy,
     HealthTestConfig, HealthTestConfigError, NistHealthMonitor, RawEntropySource, UnverifiedCrypto,
+    MIN_STARTUP_SAMPLES,
 };
 
 struct SymbolicTrng {
+    startup_remaining: u16,
     bytes: [u8; 4],
     fail_source: bool,
 }
@@ -16,6 +18,17 @@ impl RawEntropySource for SymbolicTrng {
     type Error = u8;
 
     fn fill_raw_bytes(&mut self, dest: &mut [u8]) -> Result<(), u8> {
+        if self.startup_remaining > 0 {
+            let mut i = 0usize;
+            while i < dest.len() {
+                // Deterministic 4-byte repeating pattern (0, 1, 2, 3) passes W=4, RCT=3, APT=3
+                // and leaves apt_window_seen == 0 and rct_last == Some(3) after 1024 samples.
+                dest[i] = (i & 3) as u8;
+                i += 1;
+            }
+            self.startup_remaining = self.startup_remaining.saturating_sub(dest.len() as u16);
+            return Ok(());
+        }
         if self.fail_source {
             // Simulate partial write before hardware fault to verify scrubbing.
             if !dest.is_empty() {
@@ -50,11 +63,80 @@ impl CryptoSelfTest for SymbolicKatEngine {
     }
 }
 
-/// Proof: `HealthTestConfig::new` bounds, NIST SP 800-90B RCT + APT exact trigger
-/// boundaries, latched fail-closed behavior across subsequent calls, and mandatory
-/// destination buffer scrubbing on every error path.
+/// Proof: SP 800-90B §4.3 startup gate — `fill_bytes()` fails closed with
+/// `StartupTestNotRun` (and scrubs `dest`) before startup completion and after
+/// `reset_health()`, and `run_startup_test_samples` enforces the hard
+/// `MIN_STARTUP_SAMPLES` (1024) floor.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(6)]
+fn proof_nist_startup_floor_and_pre_startup_gate() {
+    let Ok(cfg) = HealthTestConfig::new(3, 4, 3) else {
+        panic!("static valid config");
+    };
+    let mut rng = HealthCheckedEntropy::new(
+        SymbolicTrng {
+            startup_remaining: 4,
+            bytes: [10, 20, 30, 40],
+            fail_source: false,
+        },
+        cfg,
+    );
+
+    // 1. fill_bytes() MUST fail closed and scrub dest before startup test completes.
+    assert!(!rng.is_startup_passed());
+    let mut pre_buf: [u8; 4] = kani::any();
+    assert!(
+        rng.fill_bytes(&mut pre_buf)
+            == Err(EntropyError::HealthFault(
+                EntropyHealthError::StartupTestNotRun
+            ))
+    );
+    let w: usize = kani::any();
+    kani::assume(w < 4);
+    assert!(pre_buf[w] == 0);
+    kani::cover!(true, "fill_bytes rejected and scrubbed before startup test");
+
+    // 2. Public API MUST reject any sample_count < MIN_STARTUP_SAMPLES (1024).
+    let short_req: u16 = kani::any();
+    kani::assume(short_req < MIN_STARTUP_SAMPLES);
+    assert!(
+        rng.run_startup_test_samples(short_req)
+            == Err(EntropyError::HealthFault(
+                EntropyHealthError::InsufficientStartupSamples
+            ))
+    );
+    assert!(!rng.is_startup_passed());
+    kani::cover!(
+        short_req == MIN_STARTUP_SAMPLES - 1,
+        "1023-sample startup test rejected by 1024 floor"
+    );
+
+    // 3. Completing startup unlocks fill_bytes(); reset_health() re-arms the gate.
+    assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
+    assert!(rng.is_startup_passed());
+    let mut post_buf = [0u8; 4];
+    assert!(rng.fill_bytes(&mut post_buf) == Ok(()));
+    assert!(post_buf[w] == [10, 20, 30, 40][w]);
+    kani::cover!(true, "fill_bytes accepted after startup test");
+
+    rng.reset_health();
+    assert!(!rng.is_startup_passed());
+    let mut after_reset: [u8; 4] = kani::any();
+    assert!(
+        rng.fill_bytes(&mut after_reset)
+            == Err(EntropyError::HealthFault(
+                EntropyHealthError::StartupTestNotRun
+            ))
+    );
+    assert!(after_reset[w] == 0);
+    kani::cover!(true, "reset_health re-arms StartupTestNotRun gate");
+}
+
+/// Proof: `HealthTestConfig::new` bounds, exact NIST SP 800-90B RCT + APT
+/// trigger boundaries after startup completion, latched fail-closed behavior,
+/// and destination scrubbing on every error path.
+#[kani::proof]
+#[kani::unwind(6)]
 fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
     // 1. Independent config validation oracle.
     let rc: u16 = kani::any();
@@ -78,7 +160,8 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
         "invalid APT cutoff rejected"
     );
 
-    // 2. Exact RCT + APT oracle over a 4-byte stream with rct_cutoff=3, apt_window=4, apt_cutoff=3.
+    // 2. Exact RCT + APT oracle over a 4-byte stream after startup completion
+    //    (continuing from rct_last == Some(3), rct_run == 1 after the 4-byte 0..3 startup stream).
     let Ok(cfg) = HealthTestConfig::new(3, 4, 3) else {
         panic!("static valid config");
     };
@@ -87,15 +170,19 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
     let mut dest: [u8; 4] = kani::any();
     let mut rng = HealthCheckedEntropy::new(
         SymbolicTrng {
+            startup_remaining: 4,
             bytes: samples,
             fail_source,
         },
         cfg,
     );
+    assert!(rng.run_startup_test_with_floor(4, 4) == Ok(()));
+    assert!(rng.is_startup_passed());
+    assert!(rng.monitor().apt_window_seen() == 0);
 
     let res = rng.fill_bytes(&mut dest);
 
-    // Independent oracle for 4-byte stream (W=4, RCT_C=3, APT_C=3):
+    let rct_trip_prev01 = samples[0] == 3 && samples[1] == 3;
     let rct_trip_012 = samples[0] == samples[1] && samples[1] == samples[2];
     let rct_trip_123 = samples[1] == samples[2] && samples[2] == samples[3];
     let mut apt_matches = 1u8;
@@ -112,13 +199,11 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
 
     if fail_source {
         assert!(res == Err(EntropyError::Source(0x55)));
-        // Destination MUST be scrubbed to zero on hardware error!
         let w: usize = kani::any();
         kani::assume(w < 4);
         assert!(dest[w] == 0);
         kani::cover!(true, "source error scrubbed destination");
-    } else if rct_trip_012 {
-        // RCT runs before APT on sample[2]
+    } else if rct_trip_prev01 || rct_trip_012 || rct_trip_123 {
         assert!(
             res == Err(EntropyError::HealthFault(
                 EntropyHealthError::RepetitionCountExceeded
@@ -129,15 +214,6 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
         assert!(dest[w] == 0);
         assert!(!rng.is_healthy());
         kani::cover!(true, "RCT tripped and scrubbed destination");
-    } else if rct_trip_123 {
-        assert!(
-            res == Err(EntropyError::HealthFault(
-                EntropyHealthError::RepetitionCountExceeded
-            ))
-        );
-        let w: usize = kani::any();
-        kani::assume(w < 4);
-        assert!(dest[w] == 0);
     } else if apt_trip {
         assert!(
             res == Err(EntropyError::HealthFault(
@@ -154,12 +230,11 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
         let w: usize = kani::any();
         kani::assume(w < 4);
         assert!(dest[w] == samples[w]);
-        // Window of length 4 completed cleanly and reset for next window.
         assert!(rng.monitor().apt_window_seen() == 0);
-        kani::cover!(true, "healthy 4-byte draw passed and rolled APT window");
+        kani::cover!(true, "healthy 4-byte draw passed after startup test");
     }
 
-    // 3. Latched fault MUST stay fail-closed across subsequent calls until reset_health().
+    // 3. Latched fault stays fail-closed until reset_health().
     if !rng.is_healthy() {
         let mut next_buf = [0xFFu8; 4];
         let second = rng.fill_bytes(&mut next_buf);
@@ -169,39 +244,11 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
         assert!(next_buf[w] == 0);
         rng.reset_health();
         assert!(rng.is_healthy());
+        assert!(!rng.is_startup_passed());
         kani::cover!(true, "latched fault stayed closed and recovered on reset");
     }
 
-    // 4. Startup health test MUST fail closed when sample_count < apt_window (e.g. 0..4),
-    //    and succeeds only after screening at least one complete APT window (4 samples).
-    let req_samples: u16 = kani::any();
-    kani::assume(req_samples <= 4);
-    let mut startup_rng = HealthCheckedEntropy::new(
-        SymbolicTrng {
-            bytes: [1, 2, 3, 4],
-            fail_source: false,
-        },
-        cfg,
-    );
-    let startup_res = startup_rng.run_startup_test_samples(req_samples);
-    if req_samples < 4 {
-        assert!(
-            startup_res
-                == Err(EntropyError::HealthFault(
-                    EntropyHealthError::InsufficientStartupSamples
-                ))
-        );
-        kani::cover!(
-            req_samples == 0,
-            "zero-sample startup test rejected fail-closed"
-        );
-    } else {
-        assert!(startup_res == Ok(()));
-        assert!(startup_rng.monitor().apt_window_seen() == 0);
-        kani::cover!(true, "full-APT-window startup test accepted");
-    }
-
-    // 5. Direct NistHealthMonitor reset clears counters.
+    // 4. Direct NistHealthMonitor reset clears counters.
     let mut mon = NistHealthMonitor::new(cfg);
     assert!(mon.feed_sample(7) == Ok(()));
     mon.reset();

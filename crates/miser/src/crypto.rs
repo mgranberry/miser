@@ -17,9 +17,12 @@ pub enum EntropyHealthError {
     /// Adaptive Proportion Test (SP 800-90B §4.4.2): occurrences of the window
     /// reference sample reached or exceeded `apt_cutoff` within `apt_window`.
     AdaptiveProportionExceeded,
-    /// Startup health test (SP 800-90B §4.3) requested fewer samples than one
-    /// complete APT window (`apt_window`).
+    /// Startup health test (SP 800-90B §4.3) requested fewer samples than
+    /// `max(MIN_STARTUP_SAMPLES, config.apt_window())`.
     InsufficientStartupSamples,
+    /// Startup health test (SP 800-90B §4.3) has not completed since
+    /// initialization or [`HealthCheckedEntropy::reset_health`].
+    StartupTestNotRun,
 }
 
 /// Failure returned by [`HealthCheckedEntropy`].
@@ -301,6 +304,7 @@ pub trait EntropySource {
 ///     }
 /// }
 /// let mut rng = HealthCheckedEntropy::new(CounterTrng(1), HealthTestConfig::NIST_NON_BINARY_DEFAULT);
+/// rng.run_startup_test().unwrap();
 /// let mut out = [0u8; 8];
 /// rng.fill_bytes(&mut out).unwrap();
 /// assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -308,14 +312,20 @@ pub trait EntropySource {
 pub struct HealthCheckedEntropy<R> {
     raw: R,
     monitor: NistHealthMonitor,
+    startup_passed: bool,
 }
 
 impl<R> HealthCheckedEntropy<R> {
     /// Wrap `raw` with a fresh [`NistHealthMonitor`].
+    ///
+    /// [`EntropySource::fill_bytes`] fails closed with
+    /// [`EntropyHealthError::StartupTestNotRun`] until
+    /// [`Self::run_startup_test`] succeeds.
     pub const fn new(raw: R, config: HealthTestConfig) -> Self {
         Self {
             raw,
             monitor: NistHealthMonitor::new(config),
+            startup_passed: false,
         }
     }
 
@@ -329,9 +339,21 @@ impl<R> HealthCheckedEntropy<R> {
         self.monitor.is_healthy()
     }
 
+    /// Returns `true` only after [`Self::run_startup_test`] (or
+    /// [`Self::run_startup_test_samples`] with at least
+    /// `max(MIN_STARTUP_SAMPLES, apt_window)`) has succeeded since init or reset.
+    #[inline]
+    pub const fn is_startup_passed(&self) -> bool {
+        self.startup_passed
+    }
+
     /// Explicitly reset the latched health monitor after TRNG hardware recovery.
+    ///
+    /// Also clears `startup_passed`, requiring a fresh [`Self::run_startup_test`]
+    /// before [`EntropySource::fill_bytes`] will release entropy again.
     pub fn reset_health(&mut self) {
         self.monitor.reset();
+        self.startup_passed = false;
     }
 
     /// Consume the wrapper and recover the underlying raw TRNG.
@@ -353,13 +375,22 @@ impl<R: RawEntropySource> HealthCheckedEntropy<R> {
     /// 32-byte stack chunks.
     ///
     /// Fails closed with [`EntropyHealthError::InsufficientStartupSamples`] if
-    /// `sample_count < config.apt_window()` so startup screening can never succeed
-    /// without testing at least one complete APT window.
+    /// `sample_count < max(MIN_STARTUP_SAMPLES (1024), config.apt_window())` so
+    /// startup screening can never bypass the NIST SP 800-90B §4.3 floor.
     pub fn run_startup_test_samples(
         &mut self,
-        mut sample_count: u16,
+        sample_count: u16,
     ) -> Result<(), EntropyError<R::Error>> {
-        if sample_count < self.monitor.config().apt_window() {
+        let min_samples = MIN_STARTUP_SAMPLES.max(self.monitor.config().apt_window());
+        self.run_startup_test_with_floor(sample_count, min_samples)
+    }
+
+    pub(crate) fn run_startup_test_with_floor(
+        &mut self,
+        mut sample_count: u16,
+        min_samples: u16,
+    ) -> Result<(), EntropyError<R::Error>> {
+        if sample_count < min_samples {
             return Err(EntropyError::HealthFault(
                 EntropyHealthError::InsufficientStartupSamples,
             ));
@@ -377,21 +408,23 @@ impl<R: RawEntropySource> HealthCheckedEntropy<R> {
             } else {
                 32
             };
-            if let Err(err) = self.fill_bytes(&mut scratch[..chunk]) {
+            if let Err(err) = self.fill_bytes_unchecked_startup(&mut scratch[..chunk]) {
                 result = Err(err);
                 break;
             }
             sample_count -= chunk as u16;
         }
         scrub_bytes(&mut scratch[..used]);
+        if result.is_ok() {
+            self.startup_passed = true;
+        }
         result
     }
-}
 
-impl<R: RawEntropySource> EntropySource for HealthCheckedEntropy<R> {
-    type Error = EntropyError<R::Error>;
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+    fn fill_bytes_unchecked_startup(
+        &mut self,
+        dest: &mut [u8],
+    ) -> Result<(), EntropyError<R::Error>> {
         if let Some(latched) = self.monitor.fault() {
             scrub_bytes(dest);
             return Err(EntropyError::HealthFault(latched));
@@ -408,6 +441,27 @@ impl<R: RawEntropySource> EntropySource for HealthCheckedEntropy<R> {
     }
 }
 
+impl<R: RawEntropySource> EntropySource for HealthCheckedEntropy<R> {
+    type Error = EntropyError<R::Error>;
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        if !self.startup_passed {
+            scrub_bytes(dest);
+            return Err(EntropyError::HealthFault(
+                EntropyHealthError::StartupTestNotRun,
+            ));
+        }
+        self.fill_bytes_unchecked_startup(dest)
+    }
+}
+
+/// Best-effort safe-Rust zeroing under `#![forbid(unsafe_code)]` with zero external
+/// dependencies.
+///
+/// **Security note:** `core::hint::black_box` is a compiler optimization hint, not a
+/// formal guarantee against dead-store elimination (DSE). For sensitive cryptographic
+/// key material, perform hardware-backed or `volatile` zeroization at the HAL /
+/// family crate boundary.
 #[inline]
 fn scrub_bytes(buf: &mut [u8]) {
     let mut i = 0usize;
@@ -415,7 +469,6 @@ fn scrub_bytes(buf: &mut [u8]) {
         buf[i] = 0;
         i += 1;
     }
-    // Prevent dead-store elimination on stack-local scratch buffers (100% safe #![no_std]).
     core::hint::black_box(buf);
 }
 
@@ -518,14 +571,14 @@ impl<E> UnverifiedCrypto<E> {
 /// - `!Clone` and `!Copy`, and owns `E` directly so verification of one engine
 ///   cannot be transferred to a different unverified instance.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use miser::crypto::VerifiedCrypto;
 /// struct MockEngine;
 /// // Cannot construct VerifiedCrypto directly (private field):
 /// let _forged = VerifiedCrypto { engine: MockEngine };
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use miser::crypto::{CryptoSelfTest, UnverifiedCrypto, VerifiedCrypto};
 /// struct MockEngine;
 /// impl CryptoSelfTest for MockEngine {
@@ -535,6 +588,18 @@ impl<E> UnverifiedCrypto<E> {
 /// fn require_clone<T: Clone>(_: T) {}
 /// let verified: VerifiedCrypto<MockEngine> = UnverifiedCrypto::new(MockEngine).verify_kats().unwrap();
 /// require_clone(verified);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use miser::crypto::{CryptoSelfTest, UnverifiedCrypto};
+/// struct MockEngine(u8);
+/// impl CryptoSelfTest for MockEngine {
+///     type Error = ();
+///     fn run_boot_kats(&mut self) -> Result<(), ()> { Ok(()) }
+/// }
+/// let mut verified = UnverifiedCrypto::new(MockEngine(1)).verify_kats().unwrap();
+/// // Cannot obtain `&mut E` to swap in an unverified engine:
+/// *verified.engine_mut() = MockEngine(0);
 /// ```
 ///
 /// Compiling twin:
@@ -553,6 +618,8 @@ impl<E> UnverifiedCrypto<E> {
 /// }
 /// let verified = UnverifiedCrypto::new(MockEngine { kat_runs: 0 }).verify_kats().unwrap();
 /// assert_eq!(use_verified(&verified), 1);
+/// let raw = verified.into_inner();
+/// assert_eq!(raw.kat_runs, 1);
 /// ```
 #[must_use = "VerifiedCrypto holds the KAT-verified engine"]
 pub struct VerifiedCrypto<E> {
@@ -566,10 +633,13 @@ impl<E> VerifiedCrypto<E> {
         &self.engine
     }
 
-    /// Mutable access to the KAT-verified engine.
+    /// Consume the verification witness and return the underlying engine `E`.
+    ///
+    /// Destroying `VerifiedCrypto<E>` ensures the verification proof cannot be
+    /// reused or transferred to another engine instance.
     #[inline]
-    pub fn engine_mut(&mut self) -> &mut E {
-        &mut self.engine
+    pub fn into_inner(self) -> E {
+        self.engine
     }
 }
 
