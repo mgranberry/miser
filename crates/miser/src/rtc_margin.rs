@@ -721,7 +721,9 @@ pub enum PhasePullOutcome {
     /// Reconstructed peer slot timestamp is stale (`< last_sync_ms` or `<= last_freq_ref_ms`);
     /// schedule left unchanged.
     StaleTimestamp,
-    /// Applying the phase pull would overflow `u64` timestamps; schedule left unchanged.
+    /// Applying the phase pull would overflow `u64` timestamps or require lifting a negative
+    /// underflow by a non-exact fractional trimmed period (`(nominal * |trim|) % 1_000_000 != 0`),
+    /// which would lose sub-millisecond phase continuity; schedule left unchanged.
     TimestampOverflow,
     /// Bounded phase correction applied; schedule is marked [`PhaseSource::PeerCoasting`].
     Applied {
