@@ -38,6 +38,7 @@ module clock_tier_rendezvous {
   var localTier: ClockTier
   var peerPpm: int
   var phaseSource: PhaseSrc
+  var residualPhaseErrMs: int
   var schedState: SchedState
   var pulls: int
   var lastOpenRx: int
@@ -78,6 +79,9 @@ module clock_tier_rendezvous {
   pure def clampInt(v: int, lo: int, hi: int): int =
     if (v < lo) lo else if (v > hi) hi else v
 
+  pure def absInt(v: int): int =
+    if (v < 0) -v else v
+
   pure def signedPhaseErr(peerSlot: int, phase: int): int =
     if (peerSlot >= phase) {
       val rem = (peerSlot - phase) % PERIOD_MS
@@ -95,6 +99,7 @@ module clock_tier_rendezvous {
     localTier' = TierCalRc,
     peerPpm' = 5000,
     phaseSource' = SrcAuthoritative,
+    residualPhaseErrMs' = 0,
     schedState' = SchedLocked,
     pulls' = 0,
     lastOpenRx' = 995,
@@ -112,9 +117,9 @@ module clock_tier_rendezvous {
   action wakeAdvanceOk(sleepMs: int, k: int): bool = {
     val nextNow = now + sleepMs
     val center = phaseMs + k * PERIOD_MS
-    val guard = pairwiseGuardForTier(center - lastSyncMs, localTier)
+    val guard = pairwiseGuardForTier(center - lastSyncMs, localTier) + residualPhaseErrMs
     val prevCenter = phaseMs + (k - 1) * PERIOD_MS
-    val prevGuard = pairwiseGuardForTier(prevCenter - lastSyncMs, localTier)
+    val prevGuard = pairwiseGuardForTier(prevCenter - lastSyncMs, localTier) + residualPhaseErrMs
     all {
       schedState == SchedLocked,
       localTier != TierUnknown,
@@ -130,6 +135,7 @@ module clock_tier_rendezvous {
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = phaseSource,
+      residualPhaseErrMs' = residualPhaseErrMs,
       schedState' = SchedLocked,
       pulls' = pulls,
       lastOpenRx' = center - guard,
@@ -146,7 +152,7 @@ module clock_tier_rendezvous {
   action wakeGuardExceeded(sleepMs: int): bool = {
     val nextNow = now + sleepMs
     val elapsedNow = nextNow - lastSyncMs
-    val guardNow = pairwiseGuardForTier(elapsedNow, localTier)
+    val guardNow = pairwiseGuardForTier(elapsedNow, localTier) + residualPhaseErrMs
     all {
       schedState == SchedLocked,
       nextNow <= MAX_TIME,
@@ -157,6 +163,7 @@ module clock_tier_rendezvous {
       lastSyncMs' = lastSyncMs,
       localTier' = localTier,
       peerPpm' = peerPpm,
+      residualPhaseErrMs' = residualPhaseErrMs,
       phaseSource' = phaseSource,
       schedState' = SchedExpired,
       pulls' = pulls,
@@ -182,6 +189,7 @@ module clock_tier_rendezvous {
     localTier' = localTier,
     peerPpm' = peerPpm,
     phaseSource' = phaseSource,
+    residualPhaseErrMs' = residualPhaseErrMs,
     schedState' = SchedExpired,
     pulls' = pulls,
     lastOpenRx' = 0,
@@ -204,6 +212,7 @@ module clock_tier_rendezvous {
     localTier' = localTier,
     peerPpm' = peerPpm,
     phaseSource' = phaseSource,
+    residualPhaseErrMs' = residualPhaseErrMs,
     schedState' = schedState,
     pulls' = pulls,
     lastOpenRx' = lastOpenRx,
@@ -220,7 +229,9 @@ module clock_tier_rendezvous {
   action peerPullEqualAvg(offsetMs: int): bool = {
     val peerSlot = now + offsetMs
     val rawErr = signedPhaseErr(peerSlot, phaseMs)
-    val step = clampInt(rawErr / 2, -MAX_STEP_MS, MAX_STEP_MS)
+    val target = rawErr / 2
+    val step = clampInt(target, -MAX_STEP_MS, MAX_STEP_MS)
+    val residual = absInt(target - step)
     all {
       schedState == SchedLocked,
       localTier != TierUnknown,
@@ -232,6 +243,7 @@ module clock_tier_rendezvous {
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = SrcPeerCoasting,
+      residualPhaseErrMs' = residual,
       schedState' = SchedLocked,
       pulls' = pulls + 1,
       lastOpenRx' = lastOpenRx,
@@ -250,6 +262,7 @@ module clock_tier_rendezvous {
     val peerSlot = now + offsetMs
     val rawErr = signedPhaseErr(peerSlot, phaseMs)
     val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)
+    val residual = absInt(rawErr - step)
     all {
       schedState == SchedLocked,
       localTier != TierUnknown,
@@ -262,6 +275,7 @@ module clock_tier_rendezvous {
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = SrcPeerCoasting,
+      residualPhaseErrMs' = residual,
       schedState' = SchedLocked,
       pulls' = pulls + 1,
       lastOpenRx' = lastOpenRx,
@@ -283,6 +297,7 @@ module clock_tier_rendezvous {
     lastSyncMs' = now,
     localTier' = nextTier,
     peerPpm' = peerPpm,
+    residualPhaseErrMs' = 0,
     phaseSource' = SrcAuthoritative,
     schedState' = SchedLocked,
     pulls' = pulls,
@@ -359,6 +374,12 @@ module clock_tier_rendezvous {
   val inv_monotonic_sync =
     lastSyncMs <= now
 
+  val inv_residual_guard_retention = all {
+    residualPhaseErrMs >= 0,
+    (lastAction == ActWakeAdvanceOk) implies (lastGuard >= JITTER_FLOOR_MS + residualPhaseErrMs),
+    (lastAction == ActAnchorResync) implies (residualPhaseErrMs == 0),
+  }
+
   val inv_all = all {
     inv_window_bounds,
     inv_monotonic_advance,
@@ -366,6 +387,7 @@ module clock_tier_rendezvous {
     inv_peer_pull_bounded_and_coasting,
     inv_lower_tier_never_pulls,
     inv_monotonic_sync,
+    inv_residual_guard_retention,
   }
 
   temporal fairRecovery = (
@@ -384,7 +406,7 @@ module clock_tier_rendezvous {
     .expect(lastStepMs == 12 and phaseSource == SrcPeerCoasting)
     // 4. Higher-tier peer sample pulls full error clamped to -MAX_STEP_MS (-15)
     .then(peerPullHigherFull(TierXtal32k, -24))
-    .expect(lastStepMs == -15 and phaseSource == SrcPeerCoasting)
+    .expect(lastStepMs == -15 and residualPhaseErrMs == 21 and phaseSource == SrcPeerCoasting)
     // 5. Long sleep exceeds guard budget -> fails closed to SchedExpired
     .then(wakeGuardExceeded(5000))
     .expect(schedState == SchedExpired)

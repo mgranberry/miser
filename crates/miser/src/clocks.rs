@@ -67,6 +67,19 @@ impl ClockQualityTier {
             Self::UncalibratedRc | Self::Unknown => RC_STOCK_FALLBACK_PPM,
         }
     }
+
+    /// Maximum bounded frequency-trim magnitude (`±max_ppm`) permitted for this oscillator tier.
+    ///
+    /// Returns `0` for [`Self::Unknown`] so unverified clocks can never learn or apply a trim.
+    #[inline]
+    pub const fn max_ppm(self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::Xtal32k => DEFAULT_XTAL32K_PPM,
+            Self::CalibratedRc => RC_CALIBRATED_FLOOR_PPM,
+            Self::UncalibratedRc => RC_STOCK_FALLBACK_PPM,
+        }
+    }
 }
 
 /// Maximum Bluetooth Core Specification sleep clock accuracy (SCA) in ppm.

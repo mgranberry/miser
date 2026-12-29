@@ -24,6 +24,7 @@ const EXPECTED_VARS: &[&str] = &[
     "localTier",
     "peerPpm",
     "phaseSource",
+    "residualPhaseErrMs",
     "schedState",
     "pulls",
     "lastOpenRx",
@@ -74,17 +75,17 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
     let trace = ItfTrace::load_checked_in("clock_tier_rendezvous.itf.json");
     trace.assert_vars(EXPECTED_VARS);
 
-    let mut sched = RetainedSlotSchedule {
-        epoch_id: 1,
-        phase_ms: 1_000,
-        period_ms: PERIOD_MS,
-        last_sync_ms: 1_000,
-        local_ppm: ClockQualityTier::CalibratedRc.default_ppm(),
-        peer_ppm: 5_000,
-        jitter_floor_ms: JITTER_FLOOR_MS,
-        clock_tier: ClockQualityTier::CalibratedRc,
-        phase_source: PhaseSource::AuthoritativeAnchor,
-    };
+    let mut sched = RetainedSlotSchedule::new(
+        1,
+        1_000,
+        PERIOD_MS,
+        1_000,
+        ClockQualityTier::CalibratedRc.default_ppm(),
+        5_000,
+        JITTER_FLOOR_MS,
+        ClockQualityTier::CalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
 
     let mut bank = [0u32; RTC_SLOT_SCHEDULE_RETENTION_WORDS];
     let mut alloc = RtcAllocator::for_bank(&bank);
@@ -106,6 +107,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         let want_tier = parse_tier(st.field("localTier").as_tag());
         let want_peer_ppm = st.field("peerPpm").as_u32();
         let want_source = parse_source(st.field("phaseSource").as_tag());
+        let want_residual = st.field("residualPhaseErrMs").as_u32();
         let want_state = st.field("schedState").as_tag();
         let want_open = st.field("lastOpenRx").as_u64();
         let want_center = st.field("lastCenter").as_u64();
@@ -202,6 +204,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                     out,
                     PhasePullOutcome::Applied {
                         applied_step_ms: want_step,
+                        residual_error_ms: want_residual,
                         source: PhaseSource::PeerCoasting,
                     },
                     "step {step}"
@@ -219,23 +222,24 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                     out,
                     PhasePullOutcome::Applied {
                         applied_step_ms: want_step,
+                        residual_error_ms: want_residual,
                         source: PhaseSource::PeerCoasting,
                     },
                     "step {step}"
                 );
             }
             "ActAnchorResync" => {
-                sched = RetainedSlotSchedule {
-                    epoch_id: want_epoch,
-                    phase_ms: want_phase,
-                    period_ms: PERIOD_MS,
-                    last_sync_ms: want_last_sync,
-                    local_ppm: want_tier.default_ppm(),
-                    peer_ppm: want_peer_ppm,
-                    jitter_floor_ms: JITTER_FLOOR_MS,
-                    clock_tier: want_tier,
-                    phase_source: PhaseSource::AuthoritativeAnchor,
-                };
+                sched = RetainedSlotSchedule::new(
+                    want_epoch,
+                    want_phase,
+                    PERIOD_MS,
+                    want_last_sync,
+                    want_tier.default_ppm(),
+                    want_peer_ppm,
+                    JITTER_FLOOR_MS,
+                    want_tier,
+                    PhaseSource::AuthoritativeAnchor,
+                );
             }
             other => panic!("unexpected action `{other}`"),
         }
@@ -246,6 +250,7 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
         assert_eq!(sched.clock_tier, want_tier, "step {step}");
         assert_eq!(sched.peer_ppm, want_peer_ppm, "step {step}");
         assert_eq!(sched.phase_source, want_source, "step {step}");
+        assert_eq!(sched.residual_phase_err_ms(), want_residual, "step {step}");
         expect.verified();
     }
 
