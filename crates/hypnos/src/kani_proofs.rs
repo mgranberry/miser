@@ -159,6 +159,9 @@ fn proof_sleep_pin_planner_polarity_leases_and_no_button_contention() {
     let Some(hiz_pin) = PinNumber::new(9) else {
         panic!("pin 9 valid");
     };
+    let Some(high_hiz_pin) = PinNumber::new(70) else {
+        panic!("pin 70 valid");
+    };
 
     let mut planner = SleepPinPlanner::<8>::new();
     assert!(planner
@@ -188,6 +191,9 @@ fn proof_sleep_pin_planner_polarity_leases_and_no_button_contention() {
         ))
         .is_ok());
     assert!(planner.declare(PinDeclaration::mcu_hiz(hiz_pin)).is_ok());
+    assert!(planner
+        .declare(PinDeclaration::mcu_hiz(high_hiz_pin))
+        .is_ok());
     assert!(planner
         .declare(PinDeclaration::expander_output(
             0,
@@ -252,8 +258,15 @@ fn proof_sleep_pin_planner_polarity_leases_and_no_button_contention() {
     }
     assert!(found_fet && found_vrtc);
     assert!(found_od == vrtc_leased);
+    assert!(planned.is_hiz(hiz_pin));
+    assert!(planned.is_hiz(high_hiz_pin));
+    assert!(planned.is_hiz(od_pin) == !vrtc_leased);
     assert!((planned.hiz_mask() & (1u64 << 9)) != 0);
     assert!(((planned.hiz_mask() & (1u64 << 5)) != 0) == !vrtc_leased);
+    kani::cover!(
+        planned.is_hiz(high_hiz_pin),
+        "high GPIO >= 64 HiZ directive preserved without silent drop"
+    );
 
     // Expander hold reflects polarity and lease state.
     let exp_holds = planned.expander_holds();

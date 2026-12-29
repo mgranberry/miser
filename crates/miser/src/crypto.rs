@@ -5,6 +5,9 @@
 //! zero 64-bit division), fail-closed on fault, and scrubs destination buffers on
 //! any error so partial or unverified entropy is never exposed to callers.
 
+/// Minimum consecutive startup samples mandated by NIST SP 800-90B §4.3.
+pub const MIN_STARTUP_SAMPLES: u16 = 1024;
+
 /// NIST SP 800-90B continuous health test failure classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntropyHealthError {
@@ -14,6 +17,9 @@ pub enum EntropyHealthError {
     /// Adaptive Proportion Test (SP 800-90B §4.4.2): occurrences of the window
     /// reference sample reached or exceeded `apt_cutoff` within `apt_window`.
     AdaptiveProportionExceeded,
+    /// Startup health test (SP 800-90B §4.3) requested fewer samples than one
+    /// complete APT window (`apt_window`).
+    InsufficientStartupSamples,
 }
 
 /// Failure returned by [`HealthCheckedEntropy`].
@@ -335,24 +341,50 @@ impl<R> HealthCheckedEntropy<R> {
 }
 
 impl<R: RawEntropySource> HealthCheckedEntropy<R> {
-    /// Execute a NIST SP 800-90B §4.3 startup health test by drawing and discarding
-    /// `sample_count` bytes through RCT + APT in bounded 32-byte stack chunks.
-    pub fn run_startup_test(
+    /// Execute the NIST SP 800-90B §4.3 startup health test over at least
+    /// `max(MIN_STARTUP_SAMPLES (1024), config.apt_window())` consecutive raw
+    /// samples, discarding all startup output after scrubbing the stack scratch buffer.
+    pub fn run_startup_test(&mut self) -> Result<(), EntropyError<R::Error>> {
+        let min_samples = MIN_STARTUP_SAMPLES.max(self.monitor.config().apt_window());
+        self.run_startup_test_samples(min_samples)
+    }
+
+    /// Execute a startup health test over `sample_count` raw samples in bounded
+    /// 32-byte stack chunks.
+    ///
+    /// Fails closed with [`EntropyHealthError::InsufficientStartupSamples`] if
+    /// `sample_count < config.apt_window()` so startup screening can never succeed
+    /// without testing at least one complete APT window.
+    pub fn run_startup_test_samples(
         &mut self,
         mut sample_count: u16,
     ) -> Result<(), EntropyError<R::Error>> {
+        if sample_count < self.monitor.config().apt_window() {
+            return Err(EntropyError::HealthFault(
+                EntropyHealthError::InsufficientStartupSamples,
+            ));
+        }
+        let used = if sample_count < 32 {
+            sample_count as usize
+        } else {
+            32
+        };
         let mut scratch = [0u8; 32];
+        let mut result = Ok(());
         while sample_count > 0 {
             let chunk = if sample_count < 32 {
                 sample_count as usize
             } else {
                 32
             };
-            self.fill_bytes(&mut scratch[..chunk])?;
+            if let Err(err) = self.fill_bytes(&mut scratch[..chunk]) {
+                result = Err(err);
+                break;
+            }
             sample_count -= chunk as u16;
         }
-        scrub_bytes(&mut scratch);
-        Ok(())
+        scrub_bytes(&mut scratch[..used]);
+        result
     }
 }
 
@@ -383,6 +415,8 @@ fn scrub_bytes(buf: &mut [u8]) {
         buf[i] = 0;
         i += 1;
     }
+    // Prevent dead-store elimination on stack-local scratch buffers (100% safe #![no_std]).
+    core::hint::black_box(buf);
 }
 
 /// Hardware or software crypto provider capable of executing power-on NIST/FIPS

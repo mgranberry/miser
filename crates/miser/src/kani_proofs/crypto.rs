@@ -172,7 +172,36 @@ fn proof_nist_health_monitor_rct_apt_latch_and_scrub() {
         kani::cover!(true, "latched fault stayed closed and recovered on reset");
     }
 
-    // 4. Direct NistHealthMonitor reset clears counters.
+    // 4. Startup health test MUST fail closed when sample_count < apt_window (e.g. 0..4),
+    //    and succeeds only after screening at least one complete APT window (4 samples).
+    let req_samples: u16 = kani::any();
+    kani::assume(req_samples <= 4);
+    let mut startup_rng = HealthCheckedEntropy::new(
+        SymbolicTrng {
+            bytes: [1, 2, 3, 4],
+            fail_source: false,
+        },
+        cfg,
+    );
+    let startup_res = startup_rng.run_startup_test_samples(req_samples);
+    if req_samples < 4 {
+        assert!(
+            startup_res
+                == Err(EntropyError::HealthFault(
+                    EntropyHealthError::InsufficientStartupSamples
+                ))
+        );
+        kani::cover!(
+            req_samples == 0,
+            "zero-sample startup test rejected fail-closed"
+        );
+    } else {
+        assert!(startup_res == Ok(()));
+        assert!(startup_rng.monitor().apt_window_seen() == 0);
+        kani::cover!(true, "full-APT-window startup test accepted");
+    }
+
+    // 5. Direct NistHealthMonitor reset clears counters.
     let mut mon = NistHealthMonitor::new(cfg);
     assert!(mon.feed_sample(7) == Ok(()));
     mon.reset();

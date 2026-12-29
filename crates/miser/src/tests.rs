@@ -2114,7 +2114,19 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
         },
         HealthTestConfig::NIST_NON_BINARY_DEFAULT,
     );
-    healthy_rng.run_startup_test(64).unwrap();
+    assert_eq!(
+        healthy_rng.run_startup_test_samples(0),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::InsufficientStartupSamples
+        ))
+    );
+    assert_eq!(
+        healthy_rng.run_startup_test_samples(511),
+        Err(EntropyError::HealthFault(
+            EntropyHealthError::InsufficientStartupSamples
+        ))
+    );
+    healthy_rng.run_startup_test().unwrap();
     let mut buf = [0u8; 4];
     healthy_rng.fill_bytes(&mut buf).unwrap();
     assert_eq!(buf, [1, 2, 3, 4]);
@@ -2160,7 +2172,7 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
         type Error = u8;
         fn run_boot_kats(&mut self) -> Result<(), u8> {
             if self.pass {
-                self.trng.run_startup_test(16).map_err(|_| 2)?;
+                self.trng.run_startup_test().map_err(|_| 2)?;
                 Ok(())
             } else {
                 Err(1)

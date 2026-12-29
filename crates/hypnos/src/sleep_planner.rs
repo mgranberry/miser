@@ -333,14 +333,14 @@ impl PinDeclaration {
 }
 
 /// Output of [`SleepPinPlanner::build`]: a validated [`SleepPinPlan`] for MCU
-/// pins, resolved external expander holds, and a bitmask of MCU pins (`0..64`)
-/// explicitly planned for High-Z.
+/// pins, resolved external expander holds, and a full 255-pin bitset of MCU
+/// pins (`0..=254`) explicitly planned for High-Z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlannedSleepPins {
     mcu_plan: SleepPinPlan,
     expander_holds: [Option<ExpanderHoldPin>; MAX_EXPANDER_HOLD_PINS],
     expander_hold_count: u8,
-    hiz_mask: u64,
+    hiz_pins: [u64; 4],
 }
 
 impl PlannedSleepPins {
@@ -355,10 +355,25 @@ impl PlannedSleepPins {
         &self.expander_holds[..len]
     }
 
-    /// 64-bit mask of MCU GPIO pins (`0..64`) resolved to High-Z for this sleep cycle.
+    /// Returns `true` when `pin` (`0..=254`) is resolved to High-Z for this sleep cycle.
+    #[inline]
+    pub const fn is_hiz(&self, pin: PinNumber) -> bool {
+        let raw = pin.raw();
+        let word = (raw >> 6) as usize;
+        let bit = raw & 63;
+        ((self.hiz_pins[word] >> bit) & 1) != 0
+    }
+
+    /// Full 256-bit Hi-Z bitset covering all valid [`PinNumber`]s (`0..=254`).
+    #[inline]
+    pub const fn hiz_pins(&self) -> &[u64; 4] {
+        &self.hiz_pins
+    }
+
+    /// Low 64-bit mask of MCU GPIO pins (`0..64`) resolved to High-Z for this sleep cycle.
     #[inline]
     pub const fn hiz_mask(&self) -> u64 {
-        self.hiz_mask
+        self.hiz_pins[0]
     }
 }
 
@@ -511,7 +526,7 @@ impl<const N: usize> SleepPinPlanner<N> {
 
         let mut expander_holds = [None; MAX_EXPANDER_HOLD_PINS];
         let mut expander_hold_count = 0u8;
-        let mut hiz_mask = 0u64;
+        let mut hiz_pins = [0u64; 4];
 
         let mut i = 0usize;
         while i < self.len {
@@ -529,12 +544,12 @@ impl<const N: usize> SleepPinPlanner<N> {
                         let high = physical_level(active_high, asserted);
                         push_sleep_hold(&mut mcu_plan, pin.raw(), high)?;
                     }
-                    None => set_hiz_bit(&mut hiz_mask, pin.raw()),
+                    None => set_hiz_bit(&mut hiz_pins, pin.raw()),
                 },
                 DeclKind::McuOpenDrain { pin, policy } => {
                     match resolve_policy_asserted(policy, active_leases) {
                         Some(true) => push_sleep_hold(&mut mcu_plan, pin.raw(), false)?,
-                        Some(false) | None => set_hiz_bit(&mut hiz_mask, pin.raw()),
+                        Some(false) | None => set_hiz_bit(&mut hiz_pins, pin.raw()),
                     }
                 }
                 DeclKind::McuInput {
@@ -557,7 +572,7 @@ impl<const N: usize> SleepPinPlanner<N> {
                     )?;
                 }
                 DeclKind::McuHiZ { pin } => {
-                    set_hiz_bit(&mut hiz_mask, pin.raw());
+                    set_hiz_bit(&mut hiz_pins, pin.raw());
                 }
                 DeclKind::ExpanderOutput {
                     expander,
@@ -586,7 +601,7 @@ impl<const N: usize> SleepPinPlanner<N> {
             mcu_plan,
             expander_holds,
             expander_hold_count,
-            hiz_mask,
+            hiz_pins,
         })
     }
 }
@@ -610,10 +625,10 @@ const fn physical_level(active_high: bool, asserted: bool) -> bool {
 }
 
 #[inline]
-fn set_hiz_bit(mask: &mut u64, pin: u8) {
-    if pin < 64 {
-        *mask |= 1u64 << pin;
-    }
+fn set_hiz_bit(pins: &mut [u64; 4], pin: u8) {
+    let word = (pin >> 6) as usize;
+    let bit = pin & 63;
+    pins[word] |= 1u64 << bit;
 }
 
 fn push_sleep_hold(plan: &mut SleepPinPlan, pin: u8, high: bool) -> Result<(), SleepPinPlanError> {

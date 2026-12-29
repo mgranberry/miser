@@ -1255,6 +1255,7 @@ fn sleep_pin_planner_prevents_button_contention_fet_glitch_and_vrtc_wipe() {
     let p0_14_fet = PinNumber::new(14).unwrap();
     let p0_08_vrtc = PinNumber::new(8).unwrap();
     let unused_pin = PinNumber::new(12).unwrap();
+    let high_hiz_pin = PinNumber::new(70).unwrap();
 
     let mut planner = SleepPinPlanner::<8>::new();
     let btn_decl =
@@ -1277,6 +1278,9 @@ fn sleep_pin_planner_prevents_button_contention_fet_glitch_and_vrtc_wipe() {
         .unwrap();
     planner
         .declare(PinDeclaration::mcu_hiz(unused_pin))
+        .unwrap();
+    planner
+        .declare(PinDeclaration::mcu_hiz(high_hiz_pin))
         .unwrap();
     planner
         .declare(PinDeclaration::expander_output(
@@ -1320,6 +1324,8 @@ fn sleep_pin_planner_prevents_button_contention_fet_glitch_and_vrtc_wipe() {
         })
     );
     assert_ne!(unleased.hiz_mask() & (1u64 << 12), 0);
+    assert!(unleased.is_hiz(unused_pin));
+    assert!(unleased.is_hiz(high_hiz_pin));
 
     // With GNSS lease active: P0.08 VRTC stays HIGH!
     let leased = planner
