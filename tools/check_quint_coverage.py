@@ -34,6 +34,7 @@ CONFORMANCE_TESTS = (
     "crates/miser/tests/bounded_table_itf_conformance.rs",
     "crates/miser/tests/volatile_sleep_poll_itf_conformance.rs",
     "crates/miser/tests/hypnos_ble_adc_scavenging_itf_conformance.rs",
+    "crates/miser/tests/clock_tier_rendezvous_itf_conformance.rs",
 )
 
 
@@ -74,6 +75,8 @@ def run_llvm_cov() -> dict[str, tuple[int, int, float]]:
         "volatile_sleep_poll_itf_conformance",
         "--test",
         "hypnos_ble_adc_scavenging_itf_conformance",
+        "--test",
+        "clock_tier_rendezvous_itf_conformance",
         "--json",
         "--summary-only",
         "--output-path",

@@ -25,6 +25,8 @@ impl RtcBlockTag {
     pub const CLOCK_PLAN: Self = Self(0x01);
     /// Reserved `miser` tag for RC drift histogram retention (`0x02`).
     pub const MARGIN_HISTOGRAM: Self = Self(0x02);
+    /// Reserved `miser` tag for retained periodic slot schedules (`0x03`).
+    pub const SLOT_SCHEDULE: Self = Self(0x03);
     /// First tag value reserved for downstream client domains (`0x10..=0xFF`).
     pub const CLIENT_DOMAIN_MIN: u8 = 0x10;
 

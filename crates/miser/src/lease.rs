@@ -766,6 +766,33 @@ impl<K: Copy + Eq, L> WindowLease<K, L> {
         }
     }
 
+    /// Ergonomic helper to open a window with an already-constructed `lease` payload and
+    /// deadline `(until_ms, key)`, consuming the pre-armed [`ArmedTimerGuard`] automatically.
+    ///
+    /// On `Busy` or `CloseTimerRejected`, returns `Err((err, lease))` without dropping `lease`
+    /// (safe for linear drop-bomb tokens) and without mutating the window.
+    pub fn open_until_with(
+        &mut self,
+        until_ms: u64,
+        key: K,
+        lease: L,
+        push_close_timer: impl FnOnce(u64, K) -> bool,
+    ) -> Result<(), (WindowOpenError<core::convert::Infallible>, L)> {
+        if !self.is_idle() {
+            return Err((WindowOpenError::Busy, lease));
+        }
+        let Some(guard) = ArmedTimerGuard::arm_timer(until_ms, key, push_close_timer) else {
+            return Err((WindowOpenError::CloseTimerRejected, lease));
+        };
+        let _ = guard.consume();
+        self.phase = WindowPhase::Open {
+            until_ms,
+            key,
+            lease: LeaseSlot::occupied(lease),
+        };
+        Ok(())
+    }
+
     /// Close the window if `Open` with matching `key` and `now_ms >= until_ms`.
     ///
     /// Returns `true` iff the close callback was accepted and `reap` succeeded (`Idle`).

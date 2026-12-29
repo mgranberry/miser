@@ -207,6 +207,15 @@ fn proof_wake_scheduler_headroom_exempt_budget_aging_and_overruns() {
     assert!(age_sched.record_completion(2, 600, 150) == HookOutcome::Suspended);
     assert!(age_sched.unsuspend(2));
 
+    // WakeScheduler::cancel clears only the target hook's queued flag without disturbing others.
+    assert!(age_sched.enqueue(1));
+    assert!(age_sched.enqueue(2));
+    assert!(age_sched.cancel(1));
+    assert!(!age_sched.cancel(1));
+    assert!(!age_sched.cancel(99));
+    assert!(age_sched.is_due(2, 300));
+    assert!(age_sched.cancel(2));
+
     kani::cover!(
         !is_overlap && min_headroom == 0 && !b_ok,
         "exempt hook bounded by wake_budget"

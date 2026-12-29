@@ -27,6 +27,7 @@ pub mod clocks;
 pub mod dormant;
 pub mod handoff;
 pub mod lease;
+pub mod math;
 pub mod pins;
 pub mod retention;
 pub mod rtc_margin;

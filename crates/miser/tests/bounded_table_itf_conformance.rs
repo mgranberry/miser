@@ -479,11 +479,43 @@ fn bounded_table_itf_accessors_and_retain() {
     assert_eq!(tbl.len(), 2);
     assert_eq!(tbl.first_free(), None);
     assert_eq!(tbl.non_high_count(), 1);
+    assert!(tbl.can_admit(
+        &1,
+        TestTier {
+            level: 0,
+            allow_same: false
+        },
+        false
+    ));
+    assert!(!tbl.can_admit(
+        &9,
+        TestTier {
+            level: 1,
+            allow_same: false
+        },
+        false
+    ));
+    assert!(tbl.can_admit(
+        &9,
+        TestTier {
+            level: 2,
+            allow_same: false
+        },
+        false
+    ));
     assert_eq!(tbl.get(&2).unwrap().key, 2);
     assert_eq!(tbl.as_slots().len(), 2);
     tbl.update_slot(0, |e| e.rank = 5).unwrap();
     tbl.retain(|e| e.protected);
     assert_eq!(tbl.len(), 1);
+    assert!(tbl.can_admit(
+        &9,
+        TestTier {
+            level: 1,
+            allow_same: false
+        },
+        false
+    ));
     assert!(tbl.get(&1).is_none());
     assert!(tbl.get(&2).is_some());
 

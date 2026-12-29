@@ -422,6 +422,10 @@ fn proof_bounded_table_reserved_high_protection_and_non_mutating_full() {
     let can_claim_free = has_free && (inc.is_high_tier() || before_non_high < 2);
     let legal_admission_exists = has_existing || can_claim_free || has_legal_victim;
 
+    // Preflight `can_admit` MUST match exact admission existence without mutating `tbl`.
+    assert!(tbl.can_admit(&inc.key, inc.tier, inc.is_high_tier()) == legal_admission_exists);
+    assert!(*tbl.as_slots() == before);
+
     let out = tbl.upsert(inc);
     assert!(tbl.non_high_count() <= 2);
     // Complete iff check: `Err(TableFull)` occurs IF AND ONLY IF no legal admission exists.

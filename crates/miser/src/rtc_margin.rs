@@ -1,4 +1,14 @@
-//! Calibrated RC oscillator drift estimator (2-bit packed rolling epochs) and staged guard tracker.
+//! Calibrated RC oscillator drift estimator (2-bit packed rolling epochs), staged guard
+//! tracker, pairwise drift-overlap math, retained multi-miss deep-sleep slot advance,
+//! and bounded clock-tier phase pull (`HYP-11`).
+
+pub use crate::clocks::ClockQualityTier;
+use crate::handoff::{Clock, Elapsed};
+use crate::math::{
+    div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64, mul_div_floor_u64_by_u32,
+    mul_ppm_ceil_u64, PPM_SCALE,
+};
+use crate::retention::{RetentionError, RtcBlockTag, RtcRetentionSlot, RtcStorable};
 
 const EPOCH: u16 = 8192;
 const WIDTH: u32 = 2000;
@@ -113,32 +123,13 @@ impl FastEnvelope {
 /// Compute `ceil(|new - old| * 1_000_000 / old)` when it fits in `0..=MAX_IN_RANGE_PPM`
 /// (`60_000`), or `None` when the drift falls in the overflow bin (`bin == LAST`).
 ///
-/// Uses a bounded 16-step binary restoring division so 32-bit targets never emit
+/// Delegates to [`crate::math::div_ceil_bounded_u16_by_u32`] so 32-bit targets never emit
 /// `__aeabi_uldivmod` / `__udivdi3`.
 fn drift_ppm_ceil(old: u32, new: u32) -> Option<u16> {
     debug_assert!(old > 0);
     let diff = old.abs_diff(new);
-    if diff == 0 {
-        return Some(0);
-    }
-    let target = u64::from(diff) * 1_000_000;
-    let denom = u64::from(old);
-    if target > denom * u64::from(MAX_IN_RANGE_PPM) {
-        return None;
-    }
-    // `0 < target <= 60_000 * denom`, so `floor((target - 1) / denom) < 60_000 < 2^16`.
-    let mut rem = target - 1;
-    let mut q: u16 = 0;
-    let mut bit: u32 = 16;
-    while bit > 0 {
-        bit -= 1;
-        let shifted = denom << bit;
-        if rem >= shifted {
-            rem -= shifted;
-            q |= 1u16 << bit;
-        }
-    }
-    Some(q + 1)
+    let target = u64::from(diff) * u64::from(PPM_SCALE);
+    div_ceil_bounded_u16_by_u32(target, old, MAX_IN_RANGE_PPM as u16)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,6 +501,394 @@ impl CalibratedGuardState {
 
     pub fn needs_refresh(&self, now_us: u64) -> bool {
         self.is_measurement_due(now_us)
+    }
+}
+
+/// Number of `u32` payload words in [`RetainedSlotSchedule`].
+pub const RTC_SLOT_SCHEDULE_PAYLOAD_WORDS: usize = 10;
+/// Total `u32` words (header + payload + checksum) for [`RetainedSlotSchedule`] in RTC RAM.
+pub const RTC_SLOT_SCHEDULE_RETENTION_WORDS: usize =
+    RtcRetentionSlot::<RTC_SLOT_SCHEDULE_PAYLOAD_WORDS>::TOTAL_WORDS;
+const SLOT_SCHEDULE_RETENTION_VERSION: u8 = 1;
+const MAX_SLOT_ADVANCE_ITERS: u8 = 4;
+
+/// Compute the pairwise half-width RX guard window in milliseconds:
+/// `ceil(elapsed_ms * (local_ppm + peer_ppm) / 1_000_000) + jitter_floor_ms`.
+///
+/// Strictly integer-only, saturating on overflow, monotonic in all inputs, and emits zero
+/// 64-bit division libcalls on 32-bit targets.
+#[inline]
+pub const fn pairwise_guard_ms(
+    elapsed_ms: u64,
+    local_ppm: u32,
+    peer_ppm: u32,
+    jitter_floor_ms: u32,
+) -> u64 {
+    let sum_ppm = local_ppm.saturating_add(peer_ppm);
+    let drift_ms = mul_ppm_ceil_u64(elapsed_ms, sum_ppm);
+    drift_ms.saturating_add(jitter_floor_ms as u64)
+}
+
+/// Exact maximum silence horizon (`elapsed_ms`) for which
+/// `pairwise_guard_ms(elapsed_ms, local_ppm, peer_ppm, jitter_floor_ms) <= max_rx_guard_ms`.
+///
+/// Returns `0` if `jitter_floor_ms > max_rx_guard_ms`, and `u64::MAX` if `local_ppm + peer_ppm == 0`
+/// (or if the horizon saturates `u64::MAX`). Zero 64-bit division libcalls.
+#[inline]
+pub const fn max_coasting_horizon_ms(
+    local_ppm: u32,
+    peer_ppm: u32,
+    jitter_floor_ms: u32,
+    max_rx_guard_ms: u64,
+) -> u64 {
+    let floor = jitter_floor_ms as u64;
+    if floor > max_rx_guard_ms {
+        return 0;
+    }
+    let budget_ms = max_rx_guard_ms - floor;
+    let sum_ppm = local_ppm.saturating_add(peer_ppm);
+    if sum_ppm == 0 {
+        return u64::MAX;
+    }
+    match mul_div_floor_u64_by_u32(budget_ms, PPM_SCALE, sum_ppm) {
+        Some(h) => h,
+        None => u64::MAX,
+    }
+}
+
+/// Provenance of a [`RetainedSlotSchedule`]'s phase reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PhaseSource {
+    /// Synchronized directly to an authoritative infrastructure anchor / gateway.
+    AuthoritativeAnchor = 0,
+    /// Coasting or trimmed from a peer sample (never promoted to authoritative time).
+    PeerCoasting = 1,
+}
+
+impl PhaseSource {
+    #[inline]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::AuthoritativeAnchor),
+            1 => Some(Self::PeerCoasting),
+            _ => None,
+        }
+    }
+}
+
+/// Fail-closed reason why a retained periodic schedule cannot advance to a usable RX slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleExpired {
+    /// Schedule has invalid parameters (`period_ms == 0` or `clock_tier == ClockQualityTier::Unknown`).
+    InvalidSchedule,
+    /// Clock continuity was lost across reset (`Clock::Unknown`, epoch mismatch, or backward clock).
+    ClockContinuityLost,
+    /// Widened drift guard exceeds `max_guard_ms` battery cap (must fall back to discovery/resync).
+    GuardBudgetExceeded,
+    /// Advancing the schedule would overflow `u64` millisecond timestamps.
+    TimestampOverflow,
+}
+
+/// First usable future periodic RX window computed by [`RetainedSlotSchedule::advance_missed_slots`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextWakeWindow {
+    /// Number of periods advanced from `phase_ms` (`expected_center_ms == phase_ms + slots_advanced * period_ms`).
+    pub slots_advanced: u64,
+    /// Earliest RX listen open timestamp (`expected_center_ms - guard_ms`, guaranteed `>= now_ms`).
+    pub open_rx_at_ms: u64,
+    /// Nominal expected slot center timestamp.
+    pub expected_center_ms: u64,
+    /// Latest RX listen close timestamp (`expected_center_ms + guard_ms`).
+    pub close_rx_at_ms: u64,
+    /// Half-width guard margin in ms (`<= max_guard_ms`).
+    pub guard_ms: u64,
+}
+
+/// Outcome of [`RetainedSlotSchedule::resync_from_peer_sample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhasePullOutcome {
+    /// Peer sample ignored (peer tier is `Unknown` or strictly lower than local tier, or `period_ms == 0`).
+    IgnoredLowerTier,
+    /// Bounded phase correction applied; schedule is marked [`PhaseSource::PeerCoasting`].
+    Applied {
+        /// Signed phase adjustment applied in ms (`-max_step_ms..=max_step_ms`).
+        applied_step_ms: i64,
+        /// Always [`PhaseSource::PeerCoasting`].
+        source: PhaseSource,
+    },
+}
+
+/// Retained periodic wake/rendezvous schedule supporting multi-miss deep-sleep slot advance,
+/// pairwise drift-widened RX guard windows, and bounded clock-tier phase pulls (`HYP-11`).
+///
+/// Implements [`RtcStorable`] (`TAG = RtcBlockTag::SLOT_SCHEDULE`, `VERSION = 1`, `10` words,
+/// zero stack scratch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedSlotSchedule {
+    pub epoch_id: u32,
+    pub phase_ms: u64,
+    pub period_ms: u32,
+    pub last_sync_ms: u64,
+    pub local_ppm: u32,
+    pub peer_ppm: u32,
+    pub jitter_floor_ms: u32,
+    pub clock_tier: ClockQualityTier,
+    pub phase_source: PhaseSource,
+}
+
+impl RetainedSlotSchedule {
+    /// Exact maximum silence horizon (`ms`) before this schedule's guard exceeds `max_guard_ms`.
+    #[inline]
+    pub const fn max_coasting_horizon_ms(&self, max_guard_ms: u64) -> u64 {
+        max_coasting_horizon_ms(
+            self.local_ppm,
+            self.peer_ppm,
+            self.jitter_floor_ms,
+            max_guard_ms,
+        )
+    }
+
+    /// Advance across `0` or more missed periods to the **first usable future slot** at or after
+    /// `now_ms` whose widened `[center - guard, center + guard]` window has not already started
+    /// (`open_rx_at_ms >= now_ms`) and satisfies `guard <= max_guard_ms`.
+    ///
+    /// Fails closed with [`ScheduleExpired`] on invalid schedule parameters, backward clock,
+    /// drift exceeding `max_guard_ms`, or `u64` timestamp overflow.
+    pub fn advance_missed_slots(
+        &self,
+        now_ms: u64,
+        max_guard_ms: u64,
+    ) -> Result<NextWakeWindow, ScheduleExpired> {
+        if self.period_ms == 0 || !self.clock_tier.is_known() {
+            return Err(ScheduleExpired::InvalidSchedule);
+        }
+        if now_ms < self.last_sync_ms {
+            return Err(ScheduleExpired::ClockContinuityLost);
+        }
+
+        let guard_now = pairwise_guard_ms(
+            now_ms - self.last_sync_ms,
+            self.local_ppm,
+            self.peer_ppm,
+            self.jitter_floor_ms,
+        );
+        if guard_now > max_guard_ms {
+            return Err(ScheduleExpired::GuardBudgetExceeded);
+        }
+
+        let period = u64::from(self.period_ms);
+        let mut min_center = now_ms
+            .checked_add(guard_now)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+
+        let mut iter = 0u8;
+        while iter < MAX_SLOT_ADVANCE_ITERS {
+            let k = if self.phase_ms >= min_center {
+                0
+            } else {
+                let delta = min_center - self.phase_ms;
+                div_ceil_u64(delta, period).ok_or(ScheduleExpired::InvalidSchedule)?
+            };
+            let advance = k
+                .checked_mul(period)
+                .ok_or(ScheduleExpired::TimestampOverflow)?;
+            let center = self
+                .phase_ms
+                .checked_add(advance)
+                .ok_or(ScheduleExpired::TimestampOverflow)?;
+            let guard = pairwise_guard_ms(
+                center.saturating_sub(self.last_sync_ms),
+                self.local_ppm,
+                self.peer_ppm,
+                self.jitter_floor_ms,
+            );
+            if guard > max_guard_ms {
+                return Err(ScheduleExpired::GuardBudgetExceeded);
+            }
+            if let Some(open_rx_at_ms) = center.checked_sub(guard) {
+                if open_rx_at_ms >= now_ms {
+                    let close_rx_at_ms = center
+                        .checked_add(guard)
+                        .ok_or(ScheduleExpired::TimestampOverflow)?;
+                    return Ok(NextWakeWindow {
+                        slots_advanced: k,
+                        open_rx_at_ms,
+                        expected_center_ms: center,
+                        close_rx_at_ms,
+                        guard_ms: guard,
+                    });
+                }
+            }
+            let next_min = now_ms
+                .checked_add(guard)
+                .ok_or(ScheduleExpired::TimestampOverflow)?;
+            if next_min <= min_center {
+                return Err(ScheduleExpired::GuardBudgetExceeded);
+            }
+            min_center = next_min;
+            iter += 1;
+        }
+
+        Err(ScheduleExpired::GuardBudgetExceeded)
+    }
+
+    /// Validate a [`Clock`] wake sample against `self.epoch_id` and advance to the first usable
+    /// future slot. Rejects [`Clock::Unknown`], epoch mismatches, and backward clocks.
+    pub fn next_usable_slot_from_clock(
+        &self,
+        wake_clock: Clock,
+        max_guard_ms: u64,
+    ) -> Result<NextWakeWindow, ScheduleExpired> {
+        let Clock::Sample { epoch, ms } = wake_clock else {
+            return Err(ScheduleExpired::ClockContinuityLost);
+        };
+        if epoch != self.epoch_id || ms < self.last_sync_ms {
+            return Err(ScheduleExpired::ClockContinuityLost);
+        }
+        self.advance_missed_slots(ms, max_guard_ms)
+    }
+
+    /// Advance to the first usable future slot using a validated [`Elapsed`] duration from
+    /// [`crate::handoff`] and current monotonic `now_ms`.
+    pub fn next_usable_slot_after_wake(
+        &self,
+        elapsed: &Elapsed,
+        now_ms: u64,
+        max_guard_ms: u64,
+    ) -> Result<NextWakeWindow, ScheduleExpired> {
+        let min_now = self
+            .last_sync_ms
+            .checked_add(elapsed.millis())
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        if now_ms < min_now {
+            return Err(ScheduleExpired::ClockContinuityLost);
+        }
+        self.advance_missed_slots(now_ms, max_guard_ms)
+    }
+
+    /// Apply a bounded clock-tier phase pull from a received peer frame.
+    ///
+    /// - Ignores samples from `ClockQualityTier::Unknown` or any tier strictly lower than
+    ///   `self.clock_tier` (e.g. `Xtal32k` ignores `CalibratedRc` and `UncalibratedRc`) without
+    ///   mutating `self`.
+    /// - Averages half the signed phase error for equal tiers (`peer_tier == self.clock_tier`),
+    ///   or pulls full error for strictly higher tiers (`peer_tier > self.clock_tier`), clamped
+    ///   to `±max_step_ms`.
+    /// - Always records [`PhaseSource::PeerCoasting`] (never [`PhaseSource::AuthoritativeAnchor`]).
+    pub fn resync_from_peer_sample(
+        &mut self,
+        rx_done_ms: u64,
+        frame_toa_ms: u32,
+        subslot_offset_ms: u32,
+        peer_tier: ClockQualityTier,
+        max_step_ms: u32,
+    ) -> PhasePullOutcome {
+        if self.period_ms == 0 || !peer_tier.is_known() || peer_tier < self.clock_tier {
+            return PhasePullOutcome::IgnoredLowerTier;
+        }
+
+        let peer_slot_ms = rx_done_ms
+            .saturating_sub(u64::from(frame_toa_ms))
+            .saturating_sub(u64::from(subslot_offset_ms));
+        let p = u64::from(self.period_ms);
+        let half_p = p >> 1;
+
+        let raw_error: i64 = if peer_slot_ms >= self.phase_ms {
+            let (_, rem) = div_rem_u64(peer_slot_ms - self.phase_ms, p).unwrap_or((0, 0));
+            if rem <= half_p {
+                rem as i64
+            } else {
+                -((p - rem) as i64)
+            }
+        } else {
+            let (_, rem) = div_rem_u64(self.phase_ms - peer_slot_ms, p).unwrap_or((0, 0));
+            if rem <= half_p {
+                -(rem as i64)
+            } else {
+                (p - rem) as i64
+            }
+        };
+
+        let target_step = if peer_tier == self.clock_tier {
+            raw_error / 2
+        } else {
+            raw_error
+        };
+        let cap = i64::from(max_step_ms);
+        let applied_step_ms = target_step.clamp(-cap, cap);
+
+        self.phase_ms = if applied_step_ms >= 0 {
+            self.phase_ms.saturating_add(applied_step_ms as u64)
+        } else {
+            self.phase_ms.saturating_sub(applied_step_ms.unsigned_abs())
+        };
+        if rx_done_ms > self.last_sync_ms {
+            self.last_sync_ms = rx_done_ms;
+        }
+        self.phase_source = PhaseSource::PeerCoasting;
+
+        PhasePullOutcome::Applied {
+            applied_step_ms,
+            source: PhaseSource::PeerCoasting,
+        }
+    }
+}
+
+impl RtcStorable for RetainedSlotSchedule {
+    const TAG: RtcBlockTag = RtcBlockTag::SLOT_SCHEDULE;
+    const VERSION: u8 = SLOT_SCHEDULE_RETENTION_VERSION;
+    const PAYLOAD_WORDS: usize = RTC_SLOT_SCHEDULE_PAYLOAD_WORDS;
+
+    #[inline]
+    fn payload_word(&self, idx: usize) -> u32 {
+        match idx {
+            0 => self.epoch_id,
+            1 => self.phase_ms as u32,
+            2 => (self.phase_ms >> 32) as u32,
+            3 => self.period_ms,
+            4 => self.last_sync_ms as u32,
+            5 => (self.last_sync_ms >> 32) as u32,
+            6 => self.local_ppm,
+            7 => self.peer_ppm,
+            8 => self.jitter_floor_ms,
+            9 => u32::from(self.clock_tier.raw()) | (u32::from(self.phase_source as u8) << 8),
+            _ => 0,
+        }
+    }
+
+    fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+        let epoch_id = read_word(0);
+        let phase_ms = u64::from(read_word(1)) | (u64::from(read_word(2)) << 32);
+        let period_ms = read_word(3);
+        if period_ms == 0 {
+            return Err(RetentionError::InvalidPayload);
+        }
+        let last_sync_ms = u64::from(read_word(4)) | (u64::from(read_word(5)) << 32);
+        let local_ppm = read_word(6);
+        let peer_ppm = read_word(7);
+        let jitter_floor_ms = read_word(8);
+        let flags = read_word(9);
+        if (flags >> 16) != 0 {
+            return Err(RetentionError::InvalidPayload);
+        }
+        let Some(clock_tier) = ClockQualityTier::from_raw((flags & 0xFF) as u8) else {
+            return Err(RetentionError::InvalidPayload);
+        };
+        let Some(phase_source) = PhaseSource::from_raw(((flags >> 8) & 0xFF) as u8) else {
+            return Err(RetentionError::InvalidPayload);
+        };
+        Ok(Self {
+            epoch_id,
+            phase_ms,
+            period_ms,
+            last_sync_ms,
+            local_ppm,
+            peer_ppm,
+            jitter_floor_ms,
+            clock_tier,
+            phase_source,
+        })
     }
 }
 

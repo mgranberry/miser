@@ -324,6 +324,24 @@ impl<T: TableEntry, const N: usize, const RESERVED_HIGH: usize> BoundedTable<T, 
         best.map(|(idx, _, _)| idx)
     }
 
+    /// Preflight capacity/tier admission check matching [`Self::upsert`] without mutating
+    /// the table.
+    ///
+    /// Returns `true` iff upserting an entry with `(key, tier, is_high_tier)` would succeed
+    /// via refresh, free-slot insertion (respecting `RESERVED_HIGH`), or eviction of an
+    /// eligible unprotected victim. Call before arming timers so a rejected admission leaves
+    /// no stale timers behind.
+    pub fn can_admit(&self, key: &T::Key, tier: T::Tier, is_high_tier: bool) -> bool {
+        if self.find_idx(key).is_some() {
+            return true;
+        }
+        let can_claim_free = is_high_tier || self.non_high_count() < Self::NON_HIGH_CAP;
+        if can_claim_free && self.first_free().is_some() {
+            return true;
+        }
+        self.select_victim(tier, is_high_tier).is_some()
+    }
+
     /// Insert, refresh, or evict the lowest-`(tier, eviction_rank)` eligible victim.
     ///
     /// Returns `Err(TableFull(incoming))` without mutating any slot if the non-high quota

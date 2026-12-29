@@ -4,7 +4,70 @@
 use crate::retention::{
     RetentionError, RtcBlockTag, RtcRetentionSlot, RtcStorable, RtcWordStorage,
 };
+use crate::rtc_margin::{RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM};
 use crate::wake_hooks::{HookSpec, WakePhase, WakeScheduler};
+
+/// Default conservative crystal accuracy in ppm when no board-specific value is provided.
+pub const DEFAULT_XTAL32K_PPM: u32 = 50;
+
+/// Oscillator stability hierarchy ordered from lowest (`Unknown`) to highest (`Xtal32k`).
+///
+/// Used for clock-tier phase-pull dominance (`Xtal32k > CalibratedRc > UncalibratedRc > Unknown`)
+/// and fail-closed schedule recovery across deep sleep (`HYP-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ClockQualityTier {
+    /// Clock continuity or source is unknown; schedules fail closed to discovery/resync.
+    Unknown = 0,
+    /// Uncalibrated internal RC oscillator (worst-case stock fallback ppm).
+    UncalibratedRc = 1,
+    /// Periodically calibrated internal RC oscillator (bounded drift envelope).
+    CalibratedRc = 2,
+    /// External 32.768 kHz crystal (`XTAL32K` / `LFXO`).
+    Xtal32k = 3,
+}
+
+impl ClockQualityTier {
+    /// Decode a raw wire/retention byte into a [`ClockQualityTier`].
+    #[inline]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::UncalibratedRc),
+            2 => Some(Self::CalibratedRc),
+            3 => Some(Self::Xtal32k),
+            _ => None,
+        }
+    }
+
+    /// Raw `u8` discriminant (`0..=3`).
+    #[inline]
+    pub const fn raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` when the oscillator tier is known (`!= Unknown`).
+    #[inline]
+    pub const fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    /// Returns `true` iff `self` is strictly higher stability than `other`.
+    #[inline]
+    pub const fn dominates(self, other: Self) -> bool {
+        (self as u8) > (other as u8)
+    }
+
+    /// Conservative default accuracy in ppm for this oscillator tier.
+    #[inline]
+    pub const fn default_ppm(self) -> u32 {
+        match self {
+            Self::Xtal32k => DEFAULT_XTAL32K_PPM,
+            Self::CalibratedRc => RC_CALIBRATED_FLOOR_PPM,
+            Self::UncalibratedRc | Self::Unknown => RC_STOCK_FALLBACK_PPM,
+        }
+    }
+}
 
 /// Maximum Bluetooth Core Specification sleep clock accuracy (SCA) in ppm.
 pub const MAX_SLEEP_CLOCK_PPM: u16 = 500;
@@ -160,6 +223,18 @@ impl SleepClockPlan {
     #[inline]
     pub const fn is_external_xtal(self) -> bool {
         self.uses_ext_xtal32k
+    }
+
+    /// Map this plan and calibration status to a [`ClockQualityTier`].
+    #[inline]
+    pub const fn clock_quality_tier(self, rc_calibrated: bool) -> ClockQualityTier {
+        if self.uses_ext_xtal32k {
+            ClockQualityTier::Xtal32k
+        } else if rc_calibrated {
+            ClockQualityTier::CalibratedRc
+        } else {
+            ClockQualityTier::UncalibratedRc
+        }
     }
 
     /// Deterministic fallback plan when an external 32.768 kHz crystal fails at runtime.
@@ -463,6 +538,22 @@ impl SleepClockState {
     pub const fn accuracy_ppm(&self) -> u16 {
         match *self {
             Self::Xtal32k { accuracy_ppm } | Self::InternalRc { accuracy_ppm, .. } => accuracy_ppm,
+        }
+    }
+
+    /// Current [`ClockQualityTier`] derived from the active oscillator and calibration state.
+    #[inline]
+    pub const fn clock_quality_tier(&self) -> ClockQualityTier {
+        match *self {
+            Self::Xtal32k { .. } => ClockQualityTier::Xtal32k,
+            Self::InternalRc {
+                last_cal_period_q19: Some(_),
+                ..
+            } => ClockQualityTier::CalibratedRc,
+            Self::InternalRc {
+                last_cal_period_q19: None,
+                ..
+            } => ClockQualityTier::UncalibratedRc,
         }
     }
 

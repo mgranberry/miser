@@ -1222,3 +1222,204 @@ fn volatile_state_unsized_sink_reaping_stale_no_evict_and_window_renew() {
     assert_eq!(handoff_slot.poll_retry(20, |_, _| true), SleepHold::Idle);
     assert!(handoff_slot.is_idle());
 }
+
+#[test]
+fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
+    use crate::clocks::{
+        plan_sleep_clocks, BoardClocks, ClockQualityTier, SleepClockState, XtalProbeOutcome,
+    };
+    use crate::lease::{WindowLease, WindowOpenError};
+    use crate::math::{
+        div_ceil_bounded_u16, div_ceil_bounded_u16_by_u32, div_ceil_u64, div_floor_u64,
+        div_rem_u64, div_rem_u64_restoring, mul_div_ceil_u64_by_u32, mul_div_floor_u64_by_u32,
+        mul_ppm_ceil_u64,
+    };
+    use crate::retention::RtcAllocator;
+    use crate::rtc_margin::{
+        max_coasting_horizon_ms, pairwise_guard_ms, PhasePullOutcome, PhaseSource,
+        RetainedSlotSchedule, ScheduleExpired, RTC_SLOT_SCHEDULE_RETENTION_WORDS,
+    };
+    use crate::table::{BoundedTable, TableEntry};
+    use crate::wake_hooks::{HookSpec, WakePhase, WakeScheduler};
+
+    // 1. miser::math full 64-bit restoring division & ppm scaling boundaries
+    assert_eq!(div_rem_u64(0, 0), None);
+    assert_eq!(div_rem_u64_restoring(0, 0), None);
+    assert_eq!(div_floor_u64(10, 0), None);
+    assert_eq!(div_ceil_u64(10, 0), None);
+    assert_eq!(div_rem_u64(u64::MAX, 1), Some((u64::MAX, 0)));
+    assert_eq!(div_rem_u64(u64::MAX, 2), Some((u64::MAX / 2, 1)));
+    assert_eq!(div_ceil_u64(u64::MAX, 2), Some(1u64 << 63));
+    assert_eq!(
+        div_rem_u64_restoring(10_000_000_007, 1_000_000),
+        Some((10_000, 7))
+    );
+    assert_eq!(div_ceil_bounded_u16(u64::MAX, 1u64 << 50, 10), None);
+    assert_eq!(div_ceil_bounded_u16(u64::MAX, 1u64 << 62, 4), Some(4));
+    assert_eq!(
+        div_ceil_bounded_u16_by_u32(60_000_000, 1_000, 60_000),
+        Some(60_000)
+    );
+    assert_eq!(div_ceil_bounded_u16_by_u32(60_000_001, 1_000, 60_000), None);
+    assert_eq!(mul_div_floor_u64_by_u32(u64::MAX, 2, 1), Some(u64::MAX));
+    assert_eq!(mul_div_ceil_u64_by_u32(u64::MAX, 2, 1), Some(u64::MAX));
+    assert_eq!(mul_ppm_ceil_u64(1_000_001, 5_000), 5_001);
+
+    // 2. ClockQualityTier integration with SleepClockPlan & SleepClockState
+    let xtal_plan = plan_sleep_clocks(
+        BoardClocks::from_has_ext_xtal32k(true, 20),
+        XtalProbeOutcome::Oscillating,
+    );
+    assert_eq!(
+        xtal_plan.clock_quality_tier(false),
+        ClockQualityTier::Xtal32k
+    );
+    let rc_plan = plan_sleep_clocks(
+        BoardClocks::from_has_ext_xtal32k(false, 20),
+        XtalProbeOutcome::Skipped,
+    );
+    assert_eq!(
+        rc_plan.clock_quality_tier(false),
+        ClockQualityTier::UncalibratedRc
+    );
+    assert_eq!(
+        rc_plan.clock_quality_tier(true),
+        ClockQualityTier::CalibratedRc
+    );
+    let mut clk_state = SleepClockState::from_plan(rc_plan);
+    assert_eq!(
+        clk_state.clock_quality_tier(),
+        ClockQualityTier::UncalibratedRc
+    );
+    assert!(clk_state.record_rc_cal(1 << 19));
+    assert_eq!(
+        clk_state.clock_quality_tier(),
+        ClockQualityTier::CalibratedRc
+    );
+
+    // 3. RetainedSlotSchedule multi-miss advance, RtcStorable roundtrip & peer phase pull
+    let mut sched = RetainedSlotSchedule {
+        epoch_id: 2,
+        phase_ms: 1_000,
+        period_ms: 1_000,
+        last_sync_ms: 1_000,
+        local_ppm: 5_000,
+        peer_ppm: 5_000,
+        jitter_floor_ms: 5,
+        clock_tier: ClockQualityTier::CalibratedRc,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+    let h = sched.max_coasting_horizon_ms(50);
+    assert_eq!(h, max_coasting_horizon_ms(5_000, 5_000, 5, 50));
+    assert_eq!(h, 4_500);
+    assert!(pairwise_guard_ms(h, 5_000, 5_000, 5) <= 50);
+    assert!(pairwise_guard_ms(h + 1, 5_000, 5_000, 5) > 50);
+
+    let win = sched.advance_missed_slots(4_000, 50).unwrap();
+    assert_eq!(win.slots_advanced, 4);
+    assert_eq!(win.expected_center_ms, 5_000);
+    assert_eq!(win.guard_ms, 45);
+    assert_eq!(win.open_rx_at_ms, 4_955);
+    assert_eq!(win.close_rx_at_ms, 5_045);
+
+    assert_eq!(
+        sched.advance_missed_slots(6_000, 50),
+        Err(ScheduleExpired::GuardBudgetExceeded)
+    );
+
+    let mut bank = [0u32; RTC_SLOT_SCHEDULE_RETENTION_WORDS];
+    let mut alloc = RtcAllocator::for_bank(&bank);
+    let slot = alloc.carve::<RetainedSlotSchedule>().unwrap();
+    slot.stash(&mut bank, &sched).unwrap();
+    assert_eq!(slot.restore(&bank).unwrap(), sched);
+
+    assert_eq!(
+        sched.resync_from_peer_sample(4_000, 0, 0, ClockQualityTier::UncalibratedRc, 15),
+        PhasePullOutcome::IgnoredLowerTier
+    );
+    assert_eq!(
+        sched.resync_from_peer_sample(4_024, 0, 0, ClockQualityTier::CalibratedRc, 15),
+        PhasePullOutcome::Applied {
+            applied_step_ms: 12,
+            source: PhaseSource::PeerCoasting,
+        }
+    );
+    assert_eq!(sched.phase_ms, 1_012);
+    assert_eq!(sched.phase_source, PhaseSource::PeerCoasting);
+
+    // 4. WakeScheduler::cancel clears only the target hook's queued state
+    let mut ws = WakeScheduler::<2>::new(5_000, 100);
+    assert!(ws.register(HookSpec {
+        id: 1,
+        priority: 100,
+        phase: WakePhase::PostWake,
+        interval_ms: 0,
+        budget_us: 500,
+        min_radio_headroom_us: 0,
+        max_overruns: 0,
+    }));
+    assert!(ws.register(HookSpec {
+        id: 2,
+        priority: 90,
+        phase: WakePhase::PostWake,
+        interval_ms: 0,
+        budget_us: 500,
+        min_radio_headroom_us: 0,
+        max_overruns: 0,
+    }));
+    assert!(ws.enqueue(1) && ws.enqueue(2));
+    assert!(ws.cancel(1));
+    assert!(!ws.cancel(1));
+    assert!(!ws.cancel(99));
+    assert!(!ws.is_due(1, 100));
+    assert!(ws.is_due(2, 100));
+
+    // 5. BoundedTable::can_admit preflight matches upsert
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Item {
+        k: u8,
+        t: u8,
+    }
+    impl TableEntry for Item {
+        type Key = u8;
+        type Tier = u8;
+        fn key(&self) -> u8 {
+            self.k
+        }
+        fn tier(&self) -> u8 {
+            self.t
+        }
+        fn eviction_rank(&self) -> u32 {
+            0
+        }
+        fn is_high_tier(&self) -> bool {
+            self.t >= 2
+        }
+        fn refresh_from(&mut self, inc: Self) {
+            self.t = self.t.max(inc.t);
+        }
+    }
+    let mut tbl: BoundedTable<Item, 2, 1> = BoundedTable::new();
+    assert!(tbl.can_admit(&1, 0, false));
+    tbl.upsert(Item { k: 1, t: 0 }).unwrap();
+    assert!(tbl.can_admit(&1, 0, false)); // refresh
+    assert!(!tbl.can_admit(&2, 0, false)); // non-high quota full, cannot evict equal tier
+    assert!(tbl.can_admit(&2, 1, false)); // higher tier can evict k=1
+    assert!(tbl.can_admit(&2, 2, true)); // high tier claims reserved slot
+
+    // 6. WindowLease::open_until_with preserves payload on rejection
+    let mut w: WindowLease<u8, u16> = WindowLease::idle();
+    assert_eq!(
+        w.open_until_with(100, 1, 77, |_, _| false),
+        Err((WindowOpenError::CloseTimerRejected, 77))
+    );
+    w.open_until_with(100, 1, 77, |_, _| true).unwrap();
+    assert_eq!(
+        w.open_until_with(200, 2, 88, |_, _| true),
+        Err((WindowOpenError::Busy, 88))
+    );
+    assert!(w.close_if_due(100, 1, |l| {
+        assert_eq!(l, 77);
+        Ok(())
+    }));
+}

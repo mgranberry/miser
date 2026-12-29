@@ -296,6 +296,25 @@ fn window_lease_itf_lease_slot_and_owner_helpers() {
     assert_eq!(reaped, Some(88));
     assert!(win.is_idle());
 
+    // open_until_with ergonomic payload+deadline helper (reject, open, busy, close)
+    assert_eq!(
+        win.open_until_with(55, 3, 123, |_, _| false),
+        Err((WindowOpenError::CloseTimerRejected, 123))
+    );
+    assert!(win.is_idle());
+    win.open_until_with(55, 3, 123, |at, k| at == 55 && k == 3)
+        .unwrap();
+    assert_eq!(win.lease(), Some(&123));
+    assert_eq!(
+        win.open_until_with(60, 4, 456, |_, _| true),
+        Err((WindowOpenError::Busy, 456))
+    );
+    assert!(win.close_if_due(55, 3, |l| {
+        assert_eq!(l, 123);
+        Ok(())
+    }));
+    assert!(win.is_idle());
+
     // PendingReap -> lease_mut() & force_close_infallible()
     win.open_until::<()>(
         60,

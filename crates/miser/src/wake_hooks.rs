@@ -387,6 +387,24 @@ impl<const N: usize> WakeScheduler<N> {
         false
     }
 
+    /// Cancel a pending queued request for hook `id` without unregistering it or
+    /// disturbing any unrelated hooks.
+    ///
+    /// Returns `true` iff `id` is registered and had a pending queued request cleared.
+    pub fn cancel(&mut self, id: u8) -> bool {
+        let Some(idx) = self.find_index(id) else {
+            return false;
+        };
+        let Some(ref mut s) = self.slots[idx] else {
+            return false;
+        };
+        if !s.queued {
+            return false;
+        }
+        s.queued = false;
+        true
+    }
+
     pub fn drain_mask(&mut self, mut mask: u32) {
         while mask != 0 {
             let id = mask.trailing_zeros() as u8;

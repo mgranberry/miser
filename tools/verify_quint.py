@@ -26,6 +26,7 @@ SPECS: tuple[tuple[str, str, str | None, int], ...] = (
     ("bounded_table", "TableAction", None, 7),
     ("volatile_sleep_poll", "SleepAction", "fairRetryDrain", 8),
     ("hypnos_ble_adc_scavenging", "ScavengeAction", "fairAdcGuardRelease", 8),
+    ("clock_tier_rendezvous", "RendezvousAction", "fairRecovery", 4),
 )
 
 # (mutant_label, module_name, check_name, is_temporal, old_snippet, new_snippet)
@@ -272,6 +273,60 @@ NEGATIVE_MUTANTS: tuple[tuple[str, str, str, bool, str, str], ...] = (
         "    power' = CpuAwake,\n"
         "    wakeMode' = wakeMode,\n"
         "    adcTask' = AdcSwitchedPin,",
+    ),
+    (
+        "guard_budget_exceeded_stays_locked",
+        "clock_tier_rendezvous",
+        "inv_fail_closed_on_expiry",
+        False,
+        "      phaseSource' = phaseSource,\n"
+        "      schedState' = SchedExpired,\n"
+        "      pulls' = pulls,\n"
+        "      lastOpenRx' = 0,\n"
+        "      lastCenter' = 0,\n"
+        "      lastCloseRx' = 0,\n"
+        "      lastGuard' = 0,\n"
+        "      lastSlotsAdvanced' = 0,\n"
+        "      lastStepMs' = 0,\n"
+        "      lastAction' = ActWakeGuardExceeded,",
+        "      phaseSource' = phaseSource,\n"
+        "      schedState' = SchedLocked,\n"
+        "      pulls' = pulls,\n"
+        "      lastOpenRx' = 0,\n"
+        "      lastCenter' = 0,\n"
+        "      lastCloseRx' = 0,\n"
+        "      lastGuard' = 0,\n"
+        "      lastSlotsAdvanced' = 0,\n"
+        "      lastStepMs' = 0,\n"
+        "      lastAction' = ActWakeGuardExceeded,",
+    ),
+    (
+        "peer_pull_unclamped_step",
+        "clock_tier_rendezvous",
+        "inv_peer_pull_bounded_and_coasting",
+        False,
+        "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
+        "    val peerSlot = now + offsetMs\n"
+        "    val rawErr = signedPhaseErr(peerSlot, phaseMs)\n"
+        "    val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)",
+        "  action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {\n"
+        "    val peerSlot = now + offsetMs\n"
+        "    val rawErr = signedPhaseErr(peerSlot, phaseMs)\n"
+        "    val step = rawErr",
+    ),
+    (
+        "anchor_resync_stalls_recovery",
+        "clock_tier_rendezvous",
+        "fairRecovery",
+        True,
+        "    phaseSource' = SrcAuthoritative,\n"
+        "    schedState' = SchedLocked,\n"
+        "    pulls' = pulls,\n"
+        "    lastOpenRx' = now - JITTER_FLOOR_MS,",
+        "    phaseSource' = SrcAuthoritative,\n"
+        "    schedState' = schedState,\n"
+        "    pulls' = pulls,\n"
+        "    lastOpenRx' = now - JITTER_FLOOR_MS,",
     ),
 )
 

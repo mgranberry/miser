@@ -230,3 +230,357 @@ fn proof_ble_sleep_clock_unclamped_rc_retention_and_idle_policy() {
         "ExternalXtal32k stays connected"
     );
 }
+
+/// Proof #34 (HYP-11): Zero-libcall restoring-division (`div_rem_u64_restoring`, `div_rem_u64`,
+/// `div_ceil_u64`, `div_ceil_bounded_u16_by_u32`) checked against independent multiplication
+/// inequalities (zero `u64 /` in oracle).
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_math_restoring_div_exact() {
+    use crate::math::{
+        div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64, div_rem_u64_restoring,
+    };
+
+    // 1. Direct proof of pure shift-and-subtract `div_rem_u64_restoring` (exhaustive 8-bit domain).
+    let n8: u8 = kani::any();
+    let d8: u8 = kani::any();
+    let rqr = div_rem_u64_restoring(u64::from(n8), u64::from(d8));
+    if d8 == 0 {
+        assert!(rqr.is_none());
+    } else {
+        let Some((rq, rr)) = rqr else {
+            panic!("non-zero restoring denom must return Some");
+        };
+        assert!((rr as u16) < u16::from(d8));
+        assert!((rq as u16) * u16::from(d8) + (rr as u16) == u16::from(n8));
+    }
+
+    // 2. Bounded 16-step ceiling division (`div_ceil_bounded_u16_by_u32`, exhaustive 8-bit domain).
+    let bn: u8 = kani::any();
+    let bd: u8 = kani::any();
+    let max_q: u8 = kani::any();
+    let bq = div_ceil_bounded_u16_by_u32(u64::from(bn), u32::from(bd), u16::from(max_q));
+    let d16 = u16::from(bd);
+    let n16 = u16::from(bn);
+    if bd == 0 || n16 > d16 * u16::from(max_q) {
+        assert!(bq.is_none());
+    } else {
+        let Some(q16) = bq else {
+            panic!("in-range bounded ceil div must return Some");
+        };
+        assert!(q16 <= u16::from(max_q) && q16 * d16 >= n16);
+        if q16 > 0 {
+            assert!((q16 - 1) * d16 < n16);
+        }
+    }
+
+    // 3. Full 64-bit `u64::MAX` & `> u32::MAX` boundary checks.
+    assert!(div_rem_u64(u64::MAX, u64::MAX) == Some((1, 0)));
+    assert!(div_ceil_u64(u64::MAX, 1u64 << 63) == Some(2));
+    assert!(div_rem_u64_restoring((1u64 << 33) + 7, 1u64 << 32) == Some((2, 7)));
+
+    kani::cover!(d8 == 0, "div_rem_u64_restoring zero denom");
+    kani::cover!(
+        d8 > 0 && n8 > d8,
+        "div_rem_u64_restoring non-trivial quotient"
+    );
+    kani::cover!(
+        bq.is_some() && bn > 0,
+        "div_ceil_bounded_u16_by_u32 in-range"
+    );
+    kani::cover!(
+        bd > 0 && bq.is_none(),
+        "div_ceil_bounded_u16_by_u32 overflow"
+    );
+}
+
+/// Proof #35 (HYP-11): Zero-libcall `mul_div_floor_u64_by_u32` & `mul_div_ceil_u64_by_u32`
+/// checked against independent 16-bit multiplication inequalities.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_math_mul_div_exact() {
+    use crate::math::{mul_div_ceil_u64_by_u32, mul_div_floor_u64_by_u32};
+
+    let a4: u8 = kani::any::<u8>() & 0x0F;
+    let mul4: u8 = kani::any::<u8>() & 0x0F;
+    let den4: u8 = kani::any::<u8>() & 0x0F;
+    let a = u64::from(a4);
+    let mul = u32::from(mul4);
+    let den = u32::from(den4);
+
+    if den4 == 0 {
+        assert!(mul_div_floor_u64_by_u32(a, mul, 0).is_none());
+        assert!(mul_div_ceil_u64_by_u32(a, mul, 0).is_none());
+    } else {
+        let Some(mf) = mul_div_floor_u64_by_u32(a, mul, den) else {
+            panic!("non-zero denom must return Some");
+        };
+        let Some(mc) = mul_div_ceil_u64_by_u32(a, mul, den) else {
+            panic!("non-zero denom must return Some");
+        };
+        let prod = u16::from(a4) * u16::from(mul4);
+        let d16 = u16::from(den4);
+        assert!((mf as u16) * d16 <= prod && ((mf as u16) + 1) * d16 > prod);
+        assert!((mc as u16) * d16 >= prod);
+        if mc > 0 {
+            assert!(((mc as u16) - 1) * d16 < prod);
+        }
+    }
+
+    kani::cover!(den4 == 0, "mul_div zero denom");
+    kani::cover!(den4 > 0 && a4 > den4, "mul_div split-quotient path (a > d)");
+    kani::cover!(
+        den4 > 0 && a4 < den4 && mul4 > 0,
+        "mul_div fast path (a < d)"
+    );
+}
+
+/// Proof #36 (HYP-11): `pairwise_guard_ms` monotonicity and exact `max_coasting_horizon_ms`
+/// tightness (`guard(h) <= max_guard < guard(h + 1)`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_hyp11_pairwise_guard_and_horizon() {
+    use crate::rtc_margin::{max_coasting_horizon_ms, pairwise_guard_ms};
+
+    let lp: u32 = 5_000;
+    let pp: u32 = 5_000;
+    let jf: u32 = u32::from(kani::any::<u8>() & 0x07);
+    let mg: u64 = u64::from(kani::any::<u8>() & 0x0F);
+
+    let horizon = max_coasting_horizon_ms(lp, pp, jf, mg);
+    if u64::from(jf) <= mg {
+        assert!(pairwise_guard_ms(horizon, lp, pp, jf) <= mg);
+        assert!(pairwise_guard_ms(horizon + 1, lp, pp, jf) > mg);
+    } else {
+        assert!(horizon == 0);
+    }
+
+    kani::cover!(
+        u64::from(jf) <= mg && horizon > 0,
+        "tight non-zero coasting horizon"
+    );
+    kani::cover!(u64::from(jf) > mg, "jitter floor exceeds max guard");
+}
+
+/// Proof #37 (HYP-11): `RetainedSlotSchedule::advance_missed_slots` monotonic multi-miss slot
+/// advance, bounded guard window (`<= max_guard_ms`), minimality, and fail-closed expiry.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_hyp11_multi_miss_slot_advance() {
+    use crate::clocks::ClockQualityTier;
+    use crate::handoff::Clock;
+    use crate::rtc_margin::{
+        pairwise_guard_ms, PhaseSource, RetainedSlotSchedule, ScheduleExpired,
+    };
+
+    let tier_raw: u8 = kani::any::<u8>() & 0x03;
+    let Some(clock_tier) = ClockQualityTier::from_raw(tier_raw) else {
+        panic!("0..=3 must decode ClockQualityTier");
+    };
+    let period_ms: u32 = 128;
+    let phase_ms: u8 = kani::any();
+    let last_sync_ms: u8 = kani::any();
+    let now_ms: u16 = u16::from(kani::any::<u8>()) + u16::from(kani::any::<u8>());
+    let jitter_ms: u8 = kani::any::<u8>() & 0x07;
+    let max_guard_ms: u8 = kani::any::<u8>() & 0x1F;
+
+    let local_ppm: u32 = 5_000;
+    let peer_ppm: u32 = 5_000;
+
+    // Zero-period schedule MUST fail closed with InvalidSchedule.
+    let zero_period = RetainedSlotSchedule {
+        epoch_id: 7,
+        phase_ms: u64::from(phase_ms),
+        period_ms: 0,
+        last_sync_ms: u64::from(last_sync_ms),
+        local_ppm,
+        peer_ppm,
+        jitter_floor_ms: u32::from(jitter_ms),
+        clock_tier: ClockQualityTier::CalibratedRc,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+    assert!(
+        zero_period.advance_missed_slots(u64::from(now_ms), u64::from(max_guard_ms))
+            == Err(ScheduleExpired::InvalidSchedule)
+    );
+
+    let sched = RetainedSlotSchedule {
+        epoch_id: 7,
+        phase_ms: u64::from(phase_ms),
+        period_ms,
+        last_sync_ms: u64::from(last_sync_ms),
+        local_ppm,
+        peer_ppm,
+        jitter_floor_ms: u32::from(jitter_ms),
+        clock_tier,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+
+    // Clock::Unknown and epoch mismatch MUST always fail closed.
+    assert!(
+        sched.next_usable_slot_from_clock(Clock::Unknown, u64::from(max_guard_ms))
+            == Err(ScheduleExpired::ClockContinuityLost)
+    );
+    assert!(
+        sched.next_usable_slot_from_clock(
+            Clock::Sample {
+                epoch: 8,
+                ms: u64::from(now_ms)
+            },
+            u64::from(max_guard_ms)
+        ) == Err(ScheduleExpired::ClockContinuityLost)
+    );
+
+    let res = sched.advance_missed_slots(u64::from(now_ms), u64::from(max_guard_ms));
+    match res {
+        Ok(win) => {
+            assert!(period_ms > 0 && clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+            assert!(win.open_rx_at_ms >= u64::from(now_ms));
+            assert!(win.open_rx_at_ms <= win.expected_center_ms);
+            assert!(win.expected_center_ms <= win.close_rx_at_ms);
+            assert!(win.guard_ms <= u64::from(max_guard_ms));
+            assert!(win.close_rx_at_ms - win.open_rx_at_ms == 2 * win.guard_ms);
+            assert!(
+                win.expected_center_ms
+                    == u64::from(phase_ms) + win.slots_advanced * u64::from(period_ms)
+            );
+            if win.slots_advanced > 0 {
+                let prev_center =
+                    u64::from(phase_ms) + (win.slots_advanced - 1) * u64::from(period_ms);
+                let prev_guard = pairwise_guard_ms(
+                    prev_center.saturating_sub(u64::from(last_sync_ms)),
+                    local_ppm,
+                    peer_ppm,
+                    u32::from(jitter_ms),
+                );
+                assert!(prev_center < u64::from(now_ms) + prev_guard);
+            }
+        }
+        Err(ScheduleExpired::InvalidSchedule) => {
+            assert!(period_ms == 0 || !clock_tier.is_known());
+        }
+        Err(ScheduleExpired::ClockContinuityLost) => {
+            assert!(now_ms < u16::from(last_sync_ms));
+        }
+        Err(ScheduleExpired::GuardBudgetExceeded) => {
+            assert!(period_ms > 0 && clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+        }
+        Err(ScheduleExpired::TimestampOverflow) => {}
+    }
+
+    kani::cover!(
+        matches!(res, Ok(w) if w.slots_advanced >= 2),
+        "multi-miss deep-sleep slot advance (>= 2 slots)"
+    );
+    kani::cover!(
+        res == Err(ScheduleExpired::GuardBudgetExceeded),
+        "fail-closed when drift exceeds max_guard_ms"
+    );
+    kani::cover!(
+        res == Err(ScheduleExpired::InvalidSchedule),
+        "fail-closed on Unknown tier or zero period"
+    );
+}
+
+/// Proof #37 (HYP-11): `ClockQualityTier` dominance, `RetainedSlotSchedule` `RtcStorable`
+/// roundtrip, and `resync_from_peer_sample` lower-tier non-mutation & bounded `PeerCoasting`.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
+    use crate::clocks::ClockQualityTier;
+    use crate::rtc_margin::{
+        PhasePullOutcome, PhaseSource, RetainedSlotSchedule, RTC_SLOT_SCHEDULE_RETENTION_WORDS,
+    };
+
+    assert!(ClockQualityTier::Xtal32k.dominates(ClockQualityTier::CalibratedRc));
+    assert!(ClockQualityTier::CalibratedRc.dominates(ClockQualityTier::UncalibratedRc));
+    assert!(ClockQualityTier::UncalibratedRc.dominates(ClockQualityTier::Unknown));
+    assert!(ClockQualityTier::Xtal32k.default_ppm() < ClockQualityTier::CalibratedRc.default_ppm());
+    assert!(
+        ClockQualityTier::CalibratedRc.default_ppm()
+            < ClockQualityTier::UncalibratedRc.default_ppm()
+    );
+
+    let tier_raw: u8 = kani::any();
+    let peer_tier_raw: u8 = kani::any();
+    kani::assume(tier_raw <= 3 && peer_tier_raw <= 3);
+    let Some(clock_tier) = ClockQualityTier::from_raw(tier_raw) else {
+        panic!("0..=3 must decode ClockQualityTier");
+    };
+    let Some(peer_tier) = ClockQualityTier::from_raw(peer_tier_raw) else {
+        panic!("0..=3 must decode peer tier");
+    };
+
+    let period_ms: u16 = kani::any();
+    let phase_ms: u16 = kani::any();
+    let last_sync_ms: u16 = kani::any();
+    let rx_done_ms: u16 = kani::any();
+    let toa_ms: u8 = kani::any();
+    let subslot_ms: u8 = kani::any();
+    let max_step_ms: u8 = kani::any();
+
+    let sched = RetainedSlotSchedule {
+        epoch_id: 3,
+        phase_ms: u64::from(phase_ms),
+        period_ms: u32::from(period_ms),
+        last_sync_ms: u64::from(last_sync_ms),
+        local_ppm: clock_tier.default_ppm(),
+        peer_ppm: 5_000,
+        jitter_floor_ms: 5,
+        clock_tier,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+
+    // RtcStorable roundtrip through RtcAllocator + RtcSlotHandle.
+    if period_ms > 0 {
+        let mut bank = [0u32; RTC_SLOT_SCHEDULE_RETENTION_WORDS];
+        let mut alloc = RtcAllocator::for_bank(&bank);
+        let Ok(slot) = alloc.carve::<RetainedSlotSchedule>() else {
+            panic!("slot schedule must fit in RTC bank");
+        };
+        assert!(slot.stash(&mut bank, &sched).is_ok());
+        let Ok(restored) = slot.restore(&bank) else {
+            panic!("stashed RetainedSlotSchedule must restore");
+        };
+        assert!(restored == sched);
+    }
+
+    let mut pull_sched = sched;
+    let pull_out = pull_sched.resync_from_peer_sample(
+        u64::from(rx_done_ms),
+        u32::from(toa_ms),
+        u32::from(subslot_ms),
+        peer_tier,
+        u32::from(max_step_ms),
+    );
+
+    if period_ms == 0 || !peer_tier.is_known() || peer_tier < clock_tier {
+        assert!(pull_out == PhasePullOutcome::IgnoredLowerTier);
+        assert!(pull_sched == sched);
+    } else {
+        let PhasePullOutcome::Applied {
+            applied_step_ms,
+            source,
+        } = pull_out
+        else {
+            panic!("eligible peer tier must apply pull");
+        };
+        assert!(source == PhaseSource::PeerCoasting);
+        assert!(pull_sched.phase_source == PhaseSource::PeerCoasting);
+        assert!(applied_step_ms >= -i64::from(max_step_ms));
+        assert!(applied_step_ms <= i64::from(max_step_ms));
+    }
+
+    kani::cover!(
+        pull_out == PhasePullOutcome::IgnoredLowerTier && clock_tier == ClockQualityTier::Xtal32k,
+        "Xtal32k ignores lower-tier peer pull"
+    );
+    kani::cover!(
+        matches!(pull_out, PhasePullOutcome::Applied { .. }) && peer_tier.dominates(clock_tier),
+        "higher-tier peer pulls lower-tier schedule into PeerCoasting"
+    );
+    kani::cover!(
+        matches!(pull_out, PhasePullOutcome::Applied { .. }) && peer_tier == clock_tier,
+        "equal-tier peer averages phase into PeerCoasting"
+    );
+}
