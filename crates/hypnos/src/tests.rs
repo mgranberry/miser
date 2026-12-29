@@ -1214,3 +1214,28 @@ fn hypnos_runner_battery_ocv_revalidates_live_load_across_await_wrap_and_cancel(
     assert!(!plain_divider_pin);
     assert!(awake.access.lock().can_light_sleep());
 }
+
+#[test]
+#[cfg(panic = "unwind")]
+fn divider_enable_unwind_switches_off_once_before_unlock() {
+    let mut lock = SleepLock::new();
+    let mut ready = Ready::boot_stateless(&mut lock);
+    let access = ready.awake();
+    let mut calls = std::vec::Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(crate::runner::run_divider_adc_guarded(
+            &access,
+            Duration::from_ticks(0),
+            |on| {
+                calls.push((on, access.lock().active_light_guards()));
+                if on {
+                    panic!("pin raised before driver failure");
+                }
+            },
+            async {},
+        ))
+    }));
+    assert!(result.is_err());
+    assert_eq!(calls, [(true, 1), (false, 1)]);
+    assert!(access.lock().can_light_sleep());
+}

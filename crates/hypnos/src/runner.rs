@@ -20,25 +20,20 @@ enum OverlapStatus {
 /// Cancellation-safe RAII guard ensuring a switched battery divider turns off on return or drop.
 struct DividerCleanup<F: FnMut(bool)> {
     set_divider: F,
-    enabled: bool,
 }
 
 impl<F: FnMut(bool)> DividerCleanup<F> {
-    fn enable(mut set_divider: F) -> Self {
-        set_divider(true);
-        Self {
-            set_divider,
-            enabled: true,
-        }
+    fn enable(set_divider: F) -> Self {
+        // Arm cleanup before the pin can change, including on unwind.
+        let mut guard = Self { set_divider };
+        (guard.set_divider)(true);
+        guard
     }
 }
 
 impl<F: FnMut(bool)> Drop for DividerCleanup<F> {
     fn drop(&mut self) {
-        if self.enabled {
-            (self.set_divider)(false);
-            self.enabled = false;
-        }
+        (self.set_divider)(false);
     }
 }
 
@@ -576,7 +571,7 @@ where
 /// Decoupled from quiet-window OCV policy: requires only `NoLightSleep` so the APB/ADC domain
 /// stays powered across `settle_delay` and `read_adc`, while RAII `Drop` guarantees
 /// `set_divider(false)` runs unconditionally on return or future cancellation (no `RefCell`
-/// needed at call sites).
+/// needed at call sites). The setter must tolerate off after partial enable and must not panic.
 pub async fn run_divider_adc_guarded<Div, Fut, Out>(
     access: &WakeAccess<'_>,
     settle_delay: Duration,
@@ -604,7 +599,8 @@ where
 ///   across `u16::MAX -> 0` wrap) during divider settling or ADC conversion, syncs `sampler` and
 ///   discards the contaminated reading without updating EMA or successful-sample cadence.
 /// - Cancelling the future at any `.await` calls `set_divider(false)` via `DividerCleanup` and
-///   releases `NoLightSleep` without mutating `sampler`.
+///   releases `NoLightSleep`. Load synchronization persists, but no sample is recorded.
+///   The setter must tolerate off after partial enable and must not panic.
 pub async fn run_battery_ocv_guarded<LoadFn, Div, Fut>(
     access: &WakeAccess<'_>,
     sampler: &mut BatterySamplerPolicy,

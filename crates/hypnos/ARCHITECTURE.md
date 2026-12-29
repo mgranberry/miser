@@ -66,3 +66,5 @@ flowchart LR
 The runner rechecks live radio headroom before the first overlap hook and each subsequent non-exempt hook because mandatory work can consume the planned budget.
 
 All hook execution paths borrow `WakeAccess` from the recovered device. The boot-bound lock and owner borrows exclude terminal preparation during work. The board owns the schema and must keep raw owners private.
+
+Both Hypnos switched-divider helpers arm cleanup under `NoLightSleep` before calling `set_divider(true)`. On return, cancellation or unwind, cleanup calls `set_divider(false)` once before releasing the lock. Panic abort skips destructors.
