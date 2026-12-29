@@ -356,6 +356,32 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
         }
     }
 
+    /// Coalescing `Hold` arm that first reaps any overdue unconsumed `Armed(cur_at <= now_ms)`.
+    ///
+    /// Use for periodic wake owners (`beacon_wake`, `discovery_scan`, `scheduled_micro_pull`)
+    /// where an asynchronous RX event at `now_ms >= cur_at` can arrive before the overdue
+    /// `TimerFired(cur_at)` callback is drained; prevents stale `Armed(cur_at <= now_ms)` from
+    /// suppressing the next scheduled wakeup.
+    pub fn arm_earlier_hold_reaping_stale(
+        &mut self,
+        now_ms: u64,
+        at_ms: u64,
+        key: K,
+        send: impl FnOnce(u64, K) -> bool,
+    ) -> bool {
+        if matches!(
+            self.phase,
+            SlotPhase::Armed {
+                at_ms: cur_at,
+                mode: DeadlineMode::Hold,
+                ..
+            } if cur_at <= now_ms
+        ) {
+            self.phase = SlotPhase::Idle;
+        }
+        self.arm_earlier_hold(now_ms, at_ms, key, send)
+    }
+
     /// Arm a slotted `Opportunity` deadline at `at_ms` for `key`.
     ///
     /// If `now_ms > at_ms`, expires quietly to `Idle` without pushing. Replacing an existing

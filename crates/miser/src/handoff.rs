@@ -117,7 +117,7 @@ impl SleepHold {
 /// assert!(fsm.ack_timer.take_due(500, 1));
 /// assert!(fsm.poll_volatile(500, &mut sink).can_deep_sleep());
 /// ```
-pub trait VolatileState<Sink> {
+pub trait VolatileState<Sink: ?Sized> {
     fn poll_volatile(&mut self, now_ms: u64, sink: &mut Sink) -> SleepHold;
 }
 

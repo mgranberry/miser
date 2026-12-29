@@ -1083,3 +1083,102 @@ fn deadline_slot_handoff_returns_to_idle_and_coalesces_earliest_retry() {
     assert!(slot.is_idle());
     assert_eq!(emitted[2], Some((300, 4)));
 }
+
+#[test]
+fn volatile_state_unsized_sink_reaping_stale_no_evict_and_window_renew() {
+    use crate::handoff::{SleepHold, VolatileState};
+    use crate::lease::WindowLease;
+    use crate::table::BoundedSet;
+    use crate::timer::DeadlineSlot;
+
+    // 1. VolatileState<dyn Sink> works with ?Sized trait object sinks.
+    trait DynTimerSink {
+        fn push(&mut self, at_ms: u64) -> bool;
+    }
+    struct VecSink {
+        accept: bool,
+        last: Option<u64>,
+    }
+    impl DynTimerSink for VecSink {
+        fn push(&mut self, at_ms: u64) -> bool {
+            if self.accept {
+                self.last = Some(at_ms);
+                true
+            } else {
+                false
+            }
+        }
+    }
+    struct Owner {
+        slot: DeadlineSlot,
+    }
+    impl<S: DynTimerSink + ?Sized> VolatileState<S> for Owner {
+        fn poll_volatile(&mut self, now_ms: u64, sink: &mut S) -> SleepHold {
+            self.slot.poll_retry(now_ms, |at, ()| sink.push(at))
+        }
+    }
+    let mut owner = Owner {
+        slot: DeadlineSlot::new(),
+    };
+    let mut sink = VecSink {
+        accept: false,
+        last: None,
+    };
+    assert!(!owner.slot.arm_hold(10, 50, (), |at, ()| sink.push(at)));
+    sink.accept = true;
+    let dyn_sink: &mut dyn DynTimerSink = &mut sink;
+    assert_eq!(owner.poll_volatile(20, dyn_sink), SleepHold::HoldWarmSram);
+    assert_eq!(sink.last, Some(50));
+
+    // 2. arm_earlier_hold_reaping_stale replaces overdue Armed(cur_at <= now_ms).
+    let mut wake: DeadlineSlot<u8> = DeadlineSlot::new();
+    let mut sent = None;
+    assert!(wake.arm_hold(10, 100, 1, |at, k| {
+        sent = Some((at, k));
+        true
+    }));
+    sent = None;
+    // At now_ms = 100 (>= cur_at 100), overdue Armed is reaped and replaced by 200.
+    assert!(wake.arm_earlier_hold_reaping_stale(100, 200, 2, |at, k| {
+        sent = Some((at, k));
+        true
+    }));
+    assert_eq!(sent, Some((200, 2)));
+    assert_eq!(wake.armed_at_ms(), Some(200));
+
+    // 3. BoundedSet::try_insert_no_evict never evicts when full.
+    let mut set: BoundedSet<u16, 2> = BoundedSet::new();
+    assert_eq!(set.try_insert_no_evict(10), Ok(true));
+    assert_eq!(set.try_insert_no_evict(10), Ok(false));
+    assert_eq!(set.try_insert_no_evict(20), Ok(true));
+    assert_eq!(set.try_insert_no_evict(30), Err(30));
+    assert!(set.contains(&10) && set.contains(&20) && !set.contains(&30));
+
+    // 4. WindowLease::renew_until clamps to hard_ceiling_ms and preserves window on reject.
+    let mut win: WindowLease<u8, u16> = WindowLease::idle();
+    win.open_until(
+        100,
+        1,
+        |_, _| true,
+        |g| {
+            let _ = g.consume();
+            Ok::<u16, (crate::timer::ArmedTimerGuard<u8>, ())>(7)
+        },
+    )
+    .unwrap();
+    // Rejected renew leaves original (100, key 1) intact.
+    assert!(!win.renew_until(50, 250, 200, 2, |_, _| false));
+    assert_eq!(win.until_ms(), Some(100));
+    // Accepted renew clamps 250 -> hard_ceiling 200.
+    let mut renewed = None;
+    assert!(win.renew_until(50, 250, 200, 2, |at, k| {
+        renewed = Some((at, k));
+        true
+    }));
+    assert_eq!(renewed, Some((200, 2)));
+    assert_eq!(win.until_ms(), Some(200));
+    // Old key 1 is fenced; new key 2 at 200 closes cleanly.
+    assert!(!win.close_if_due(200, 1, |_| Ok(())));
+    assert!(win.close_if_due(200, 2, |_| Ok(())));
+    assert!(win.is_idle());
+}

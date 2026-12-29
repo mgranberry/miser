@@ -457,6 +457,24 @@ impl<Id: Copy + Eq, const N: usize> BoundedSet<Id, N> {
         true
     }
 
+    /// Insert `id` without evicting existing entries.
+    ///
+    /// - Returns `Ok(false)` without mutation if `id` is already present.
+    /// - Returns `Ok(true)` if inserted into a free slot.
+    /// - Returns `Err(id)` without mutation if full (or `N == 0`).
+    pub fn try_insert_no_evict(&mut self, id: Id) -> Result<bool, Id> {
+        if self.contains(&id) {
+            return Ok(false);
+        }
+        let len = self.len as usize;
+        if len >= N {
+            return Err(id);
+        }
+        self.entries[len] = Some(id);
+        self.len += 1;
+        Ok(true)
+    }
+
     /// Remove `id` if present, preserving FIFO order of remaining entries.
     pub fn remove(&mut self, id: &Id) -> bool {
         let len = self.len as usize;
