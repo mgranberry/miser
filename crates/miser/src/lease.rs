@@ -608,11 +608,12 @@ impl<K, L> WindowLease<K, L> {
         }
     }
 
-    /// Extend an `Open` window's deadline up to `hard_ceiling_ms` (`new_until_ms.min(hard_ceiling_ms).max(now_ms)`).
+    /// Extend an `Open` window's deadline up to `hard_ceiling_ms` (`new_until_ms.min(hard_ceiling_ms)`).
     ///
-    /// - Returns `false` without mutating the window if not `Open`, if the clamped target is not
-    ///   strictly later than the current deadline, or if `send(target, new_key)` rejects (leaving
-    ///   the existing `Open` window and its original deadline/key intact).
+    /// - Returns `false` without mutating the window if not `Open`, if the window has already
+    ///   reached/passed its current deadline (`now_ms >= cur_until`), if the ceiling-clamped
+    ///   target is not strictly later than `cur_until`, or if `send(target, new_key)` rejects
+    ///   (leaving the existing `Open` window and its original deadline/key intact).
     /// - Returns `true` and updates `(until_ms, key)` only after `send` accepts.
     pub fn renew_until(
         &mut self,
@@ -628,7 +629,10 @@ impl<K, L> WindowLease<K, L> {
         let WindowPhase::Open { until_ms, key, .. } = &mut self.phase else {
             return false;
         };
-        let target = new_until_ms.min(hard_ceiling_ms).max(now_ms);
+        if now_ms >= *until_ms {
+            return false;
+        }
+        let target = new_until_ms.min(hard_ceiling_ms);
         if target <= *until_ms {
             return false;
         }

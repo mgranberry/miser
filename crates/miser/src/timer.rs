@@ -108,6 +108,9 @@ pub enum DeadlineMode {
     /// Slotted wake opportunity: expires quietly to `Idle` if `now_ms > at_ms` while unsubmitted,
     /// and reports `SleepHold::Discardable` once armed.
     Opportunity = 1,
+    /// Handoff-only retry buffer: clamps missed retries to `at_ms.max(now_ms)`, holds `WarmSleep`
+    /// while `Retry`, and returns to `Idle` immediately upon host acceptance.
+    Handoff = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,7 +265,7 @@ impl<K> DeadlineSlot<K> {
                 ..
             } => SleepHold::Discardable,
             SlotPhase::Armed {
-                mode: DeadlineMode::Hold,
+                mode: DeadlineMode::Hold | DeadlineMode::Handoff,
                 ..
             }
             | SlotPhase::Retry { .. } => SleepHold::HoldWarmSram,
@@ -454,6 +457,12 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
                     };
                 }
             }
+            DeadlineMode::Handoff => {
+                let target = at_ms.max(now_ms);
+                if send(target, key) {
+                    self.phase = SlotPhase::Idle;
+                }
+            }
         }
         self.sleep_hold()
     }
@@ -462,8 +471,9 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
     /// callbacks and only need a backpressure retry buffer.
     ///
     /// Returns to `Idle` immediately on host acceptance (never leaving a stale `Armed` deadline
-    /// that could suppress a later handoff); retains `Retry` (`SleepHold::HoldWarmSram`) on
-    /// rejection until [`Self::poll_handoff`] succeeds.
+    /// that could suppress a later handoff); retains `Retry` (`DeadlineMode::Handoff`,
+    /// `SleepHold::HoldWarmSram`) on rejection until [`Self::poll_handoff`] / [`Self::poll_retry`]
+    /// succeeds.
     pub fn arm_handoff(
         &mut self,
         now_ms: u64,
@@ -479,7 +489,7 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
         self.phase = SlotPhase::Retry {
             at_ms: target,
             key,
-            mode: DeadlineMode::Hold,
+            mode: DeadlineMode::Handoff,
         };
         false
     }
@@ -498,7 +508,7 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
             SlotPhase::Retry {
                 at_ms: cur_at,
                 key: cur_key,
-                mode: DeadlineMode::Hold,
+                mode: DeadlineMode::Handoff,
             } => {
                 let (merged_at, merged_key) = if cur_at <= target {
                     (cur_at.max(now_ms), cur_key)
@@ -511,21 +521,10 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
         }
     }
 
-    /// Retry a backpressure-deferred handoff submission, returning to `Idle` on acceptance.
+    /// Retry a backpressure-deferred submission, preserving the original obligation's provenance
+    /// (`Handoff -> Idle`, `Hold -> Armed`, `Opportunity -> Armed/Idle`).
     pub fn poll_handoff(&mut self, now_ms: u64, send: impl FnOnce(u64, K) -> bool) -> SleepHold {
-        let SlotPhase::Retry {
-            at_ms,
-            key,
-            mode: DeadlineMode::Hold,
-        } = self.phase
-        else {
-            return self.sleep_hold();
-        };
-        let target = at_ms.max(now_ms);
-        if send(target, key) {
-            self.phase = SlotPhase::Idle;
-        }
-        self.sleep_hold()
+        self.poll_retry(now_ms, send)
     }
 
     /// Consume a due host timer callback iff `self` is `Armed` with `key` and `now_ms >= at_ms`.

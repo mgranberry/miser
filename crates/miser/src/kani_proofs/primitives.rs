@@ -235,6 +235,75 @@ fn proof_window_lease_atomic_open_rollback_and_pending_reap() {
     kani::cover!(timer_ok && open_ok && first_reap_ok, "clean_due_close");
 }
 
+#[kani::proof]
+fn proof_window_lease_renew_ceiling_and_deadline_handoff_provenance() {
+    // 1. WindowLease::renew_until NEVER exceeds hard_ceiling_ms, NEVER resurrects overdue windows,
+    //    and preserves original (until_ms, key) on any rejection.
+    let cur_until: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    let new_until: u64 = kani::any();
+    let ceiling: u64 = kani::any();
+    let send_ok: bool = kani::any();
+    kani::assume(cur_until > 0 && cur_until < u64::MAX);
+
+    let mut win: WindowLease<u8, u8> = WindowLease::idle();
+    let _ = win.open_until(
+        cur_until,
+        1,
+        |_, _| true,
+        |g| {
+            let _ = g.consume();
+            Ok::<u8, (ArmedTimerGuard<u8>, ())>(7)
+        },
+    );
+    let mut emitted_at: Option<u64> = None;
+    let renewed = win.renew_until(now_ms, new_until, ceiling, 2, |at, _| {
+        emitted_at = Some(at);
+        send_ok
+    });
+
+    if now_ms >= cur_until || new_until.min(ceiling) <= cur_until {
+        assert!(!renewed && emitted_at.is_none() && win.until_ms() == Some(cur_until));
+    } else if !send_ok {
+        assert!(!renewed && emitted_at == Some(new_until.min(ceiling)));
+        assert!(win.until_ms() == Some(cur_until));
+    } else {
+        assert!(renewed && emitted_at == Some(new_until.min(ceiling)));
+        assert!(win.until_ms().unwrap() <= ceiling);
+        assert!(win.until_ms().unwrap() > cur_until);
+    }
+    assert!(win.force_close(|_| Ok(())));
+
+    // 2. DeadlineSlot preserves Hold vs Handoff provenance regardless of poll_retry/poll_handoff.
+    let is_handoff: bool = kani::any();
+    let use_poll_handoff: bool = kani::any();
+    let mut slot: DeadlineSlot<u8> = DeadlineSlot::new();
+    if is_handoff {
+        assert!(!slot.arm_handoff(10, 100, 1, |_, _| false));
+    } else {
+        assert!(!slot.arm_hold(10, 100, 1, |_, _| false));
+    }
+    let sh = if use_poll_handoff {
+        slot.poll_handoff(20, |_, _| true)
+    } else {
+        slot.poll_retry(20, |_, _| true)
+    };
+    if is_handoff {
+        assert!(sh == SleepHold::Idle && slot.is_idle());
+    } else {
+        assert!(sh == SleepHold::HoldWarmSram && slot.is_armed());
+        assert!(slot.take_due(100, 1));
+    }
+
+    kani::cover!(now_ms >= cur_until, "overdue_window_rejected");
+    kani::cover!(
+        now_ms < cur_until && new_until.min(ceiling) > cur_until && send_ok,
+        "ceiling_bounded_renew_accepted"
+    );
+    kani::cover!(!is_handoff && use_poll_handoff, "hold_polled_via_handoff");
+    kani::cover!(is_handoff && !use_poll_handoff, "handoff_polled_via_retry");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProofEntry {
     key: u8,

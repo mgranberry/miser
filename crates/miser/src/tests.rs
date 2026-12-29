@@ -1181,4 +1181,44 @@ fn volatile_state_unsized_sink_reaping_stale_no_evict_and_window_renew() {
     assert!(!win.close_if_due(200, 1, |_| Ok(())));
     assert!(win.close_if_due(200, 2, |_| Ok(())));
     assert!(win.is_idle());
+
+    // 5. Astra counterexample #1: overdue window (now_ms >= cur_until) & expired ceiling MUST NOT renew.
+    let mut win2: WindowLease<u8, u16> = WindowLease::idle();
+    win2.open_until(
+        100,
+        1,
+        |_, _| true,
+        |g| {
+            let _ = g.consume();
+            Ok::<u16, (crate::timer::ArmedTimerGuard<u8>, ())>(9)
+        },
+    )
+    .unwrap();
+    // Exact expiry (now_ms == 100) and overdue (now_ms == 201 > hard_ceiling 200) rejected without touching send!
+    assert!(!win2.renew_until(100, 250, 200, 2, |_, _| panic!("must not emit")));
+    assert!(!win2.renew_until(201, 250, 200, 2, |_, _| panic!("must not emit")));
+    assert!(!win2.renew_until(50, 250, 100, 2, |_, _| panic!("must not emit")));
+    assert!(
+        !win2.renew_until(u64::MAX, u64::MAX, u64::MAX, 2, |_, _| panic!(
+            "must not emit"
+        ))
+    );
+    assert_eq!(win2.until_ms(), Some(100));
+    assert!(win2.close_if_due(201, 1, |_| Ok(())));
+    assert!(win2.is_idle());
+
+    // 6. Astra counterexample #2: mixed poll_handoff/poll_retry preserves original obligation provenance!
+    let mut hold_slot: DeadlineSlot<u8> = DeadlineSlot::new();
+    assert!(!hold_slot.arm_hold(10, 100, 1, |_, _| false));
+    assert_eq!(
+        hold_slot.poll_handoff(20, |_, _| true),
+        SleepHold::HoldWarmSram
+    );
+    assert!(hold_slot.is_armed());
+    assert!(hold_slot.take_due(100, 1));
+
+    let mut handoff_slot: DeadlineSlot<u8> = DeadlineSlot::new();
+    assert!(!handoff_slot.arm_handoff(10, 100, 2, |_, _| false));
+    assert_eq!(handoff_slot.poll_retry(20, |_, _| true), SleepHold::Idle);
+    assert!(handoff_slot.is_idle());
 }
