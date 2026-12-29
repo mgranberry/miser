@@ -1756,6 +1756,42 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         assert_eq!(underflow_trim.phase_ms(), 1_004);
         assert_eq!(underflow_trim.next_slot_ms(1), Some(2_009));
 
+        // Fractional trim underflow (`phase=0, period=1000, trim=+2500 ppm, step=-1 ms`) has
+        // non-zero sub-millisecond remainder (`1000 * 2500 % 1_000_000 == 500_000 != 0`) and
+        // MUST fail closed with TimestampOverflow leaving schedule state unchanged.
+        let mut frac_underflow = RetainedSlotSchedule::new(
+            2,
+            0,
+            p1000,
+            0,
+            5_000,
+            50,
+            5,
+            ClockQualityTier::CalibratedRc,
+            PhaseSource::AuthoritativeAnchor,
+        );
+        assert_eq!(frac_underflow.observe_anchor_sync(0, 0, 0), Ok(0));
+        assert_eq!(
+            frac_underflow.observe_anchor_sync(2_005, 2_000, 0),
+            Ok(2_500)
+        );
+        assert_eq!(frac_underflow.phase_ms(), 0);
+        assert_eq!(frac_underflow.ppm_trim(), 2_500);
+        let frac_before = frac_underflow;
+        // Slot 4 is `apply_ppm_trim_ms(4000, 2500) = 4010`; chirp at 4009 gives step = -1 ms.
+        assert_eq!(
+            frac_underflow.resync_from_peer_sample(
+                peer_a,
+                4_009,
+                0,
+                0,
+                ClockQualityTier::Xtal32k,
+                15,
+            ),
+            PhasePullOutcome::TimestampOverflow
+        );
+        assert_eq!(frac_underflow, frac_before);
+
         // Positive phase saturation near u64::MAX fails closed with TimestampOverflow without mutation.
         let mut near_max = RetainedSlotSchedule::new(
             2,

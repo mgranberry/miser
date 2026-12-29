@@ -1085,6 +1085,28 @@ fn proof_hyp11_equal_tier_preserves_populated_ppm_trim() {
     assert!(underflow.phase_ms() == 1_004);
     assert!(underflow.next_slot_ms(1) == Some(2_009));
 
+    // Fractional trim underflow (`phase=0, period=1000, trim=+2500, step=-1`) fails closed
+    // with TimestampOverflow and zero state mutation instead of discarding 0.5 ms remainder.
+    let mut frac_uf = RetainedSlotSchedule::new(
+        1,
+        0,
+        NonZeroU32::new(1_000).unwrap(),
+        0,
+        5_000,
+        50,
+        5,
+        ClockQualityTier::CalibratedRc,
+        PhaseSource::AuthoritativeAnchor,
+    );
+    assert!(frac_uf.observe_anchor_sync(0, 0, 0) == Ok(0));
+    assert!(frac_uf.observe_anchor_sync(2_005, 2_000, 0) == Ok(2_500));
+    let frac_before = frac_uf;
+    assert!(
+        frac_uf.resync_from_peer_sample(peer_hi, 4_009, 0, 0, ClockQualityTier::Xtal32k, 15)
+            == PhasePullOutcome::TimestampOverflow
+    );
+    assert!(frac_uf == frac_before);
+
     kani::cover!(positive, "equal-tier preserves positive populated ppm_trim");
     kani::cover!(
         !positive,

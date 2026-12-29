@@ -1443,9 +1443,11 @@ impl RetainedSlotSchedule {
 
     /// Checked trimmed-lattice-preserving phase shift by `step` ms.
     ///
-    /// When `step < 0` and `base < |step|`, lifts forward by the minimal number of **effective
-    /// trimmed periods** (`apply_ppm_trim_ms(periods * period, trim)`) so future trimmed slot
-    /// centers stay congruent on the active trimmed lattice. Returns `None` on `u64` overflow.
+    /// When `step < 0` and `base < |step|`, lifts forward by the minimal number of **exact
+    /// integer trimmed periods** (`apply_ppm_trim_ms(periods * period, trim)`) so every future
+    /// trimmed slot center stays bit-exact on the active trimmed lattice. Fails closed (`None`)
+    /// on `u64` overflow or when `trim != 0` would discard a fractional sub-millisecond remainder
+    /// (`(periods * period * |trim|) % 1_000_000 != 0`).
     #[inline]
     fn checked_shift_phase_ms(base: u64, step: i64, period: u64, trim: i32) -> Option<u64> {
         if step >= 0 {
@@ -1461,10 +1463,20 @@ impl RetainedSlotSchedule {
             return None;
         }
         let mut periods = div_ceil_u64(deficit, eff_period)?;
-        let mut lift = apply_ppm_trim_ms(periods.checked_mul(period)?, trim)?;
+        let mut nominal = periods.checked_mul(period)?;
+        let mut lift = apply_ppm_trim_ms(nominal, trim)?;
         if lift < deficit {
             periods = periods.checked_add(1)?;
-            lift = apply_ppm_trim_ms(periods.checked_mul(period)?, trim)?;
+            nominal = periods.checked_mul(period)?;
+            lift = apply_ppm_trim_ms(nominal, trim)?;
+        }
+        if trim != 0 {
+            let (_, r) = div_rem_u64(nominal, u64::from(PPM_SCALE))?;
+            let (_, frac_rem) =
+                div_rem_u64(r * u64::from(trim.unsigned_abs()), u64::from(PPM_SCALE))?;
+            if frac_rem != 0 {
+                return None;
+            }
         }
         base.checked_add(lift)?.checked_sub(sub)
     }
