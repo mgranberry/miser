@@ -244,7 +244,6 @@ fn proof_window_lease_renew_ceiling_and_deadline_handoff_provenance() {
     let new_until: u64 = kani::any();
     let ceiling: u64 = kani::any();
     let send_ok: bool = kani::any();
-    kani::assume(cur_until > 0 && cur_until < u64::MAX);
 
     let mut win: WindowLease<u8, u8> = WindowLease::idle();
     let _ = win.open_until(
@@ -257,7 +256,8 @@ fn proof_window_lease_renew_ceiling_and_deadline_handoff_provenance() {
         },
     );
     let mut emitted_at: Option<u64> = None;
-    let renewed = win.renew_until(now_ms, new_until, ceiling, 2, |at, _| {
+    let renewed = win.renew_until(now_ms, new_until, ceiling, 2, |at, key| {
+        assert!(key == 2);
         emitted_at = Some(at);
         send_ok
     });
@@ -271,6 +271,10 @@ fn proof_window_lease_renew_ceiling_and_deadline_handoff_provenance() {
         assert!(renewed && emitted_at == Some(new_until.min(ceiling)));
         assert!(win.until_ms().unwrap() <= ceiling);
         assert!(win.until_ms().unwrap() > cur_until);
+    }
+    assert!(win.active_key() == Some(if renewed { 2 } else { 1 }));
+    if renewed {
+        assert!(win.until_ms() == emitted_at);
     }
     assert!(win.force_close(|_| Ok(())));
 
