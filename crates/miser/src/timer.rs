@@ -432,6 +432,76 @@ impl<K: Copy + Eq> DeadlineSlot<K> {
         self.sleep_hold()
     }
 
+    /// Submit a one-shot handoff deadline (`at_ms.max(now_ms)`) for FSMs that fence their own
+    /// callbacks and only need a backpressure retry buffer.
+    ///
+    /// Returns to `Idle` immediately on host acceptance (never leaving a stale `Armed` deadline
+    /// that could suppress a later handoff); retains `Retry` (`SleepHold::HoldWarmSram`) on
+    /// rejection until [`Self::poll_handoff`] succeeds.
+    pub fn arm_handoff(
+        &mut self,
+        now_ms: u64,
+        at_ms: u64,
+        key: K,
+        send: impl FnOnce(u64, K) -> bool,
+    ) -> bool {
+        let target = at_ms.max(now_ms);
+        if send(target, key) {
+            self.phase = SlotPhase::Idle;
+            return true;
+        }
+        self.phase = SlotPhase::Retry {
+            at_ms: target,
+            key,
+            mode: DeadlineMode::Hold,
+        };
+        false
+    }
+
+    /// Coalescing handoff submit: if a prior handoff is in `Retry`, keeps the earliest deadline
+    /// (preserving the earlier key on ties) and retries immediately; returns to `Idle` on accept.
+    pub fn arm_earlier_handoff(
+        &mut self,
+        now_ms: u64,
+        at_ms: u64,
+        key: K,
+        send: impl FnOnce(u64, K) -> bool,
+    ) -> bool {
+        let target = at_ms.max(now_ms);
+        match self.phase {
+            SlotPhase::Retry {
+                at_ms: cur_at,
+                key: cur_key,
+                mode: DeadlineMode::Hold,
+            } => {
+                let (merged_at, merged_key) = if cur_at <= target {
+                    (cur_at.max(now_ms), cur_key)
+                } else {
+                    (target, key)
+                };
+                self.arm_handoff(now_ms, merged_at, merged_key, send)
+            }
+            _ => self.arm_handoff(now_ms, target, key, send),
+        }
+    }
+
+    /// Retry a backpressure-deferred handoff submission, returning to `Idle` on acceptance.
+    pub fn poll_handoff(&mut self, now_ms: u64, send: impl FnOnce(u64, K) -> bool) -> SleepHold {
+        let SlotPhase::Retry {
+            at_ms,
+            key,
+            mode: DeadlineMode::Hold,
+        } = self.phase
+        else {
+            return self.sleep_hold();
+        };
+        let target = at_ms.max(now_ms);
+        if send(target, key) {
+            self.phase = SlotPhase::Idle;
+        }
+        self.sleep_hold()
+    }
+
     /// Consume a due host timer callback iff `self` is `Armed` with `key` and `now_ms >= at_ms`.
     ///
     /// Fences early, stale-key, duplicate, `Retry`, and post-cancel callbacks in one check.

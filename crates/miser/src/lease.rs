@@ -429,6 +429,10 @@ impl<L> LeaseSlot<L> {
         self.inner.is_some()
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.inner.is_none()
+    }
+
     pub const fn as_ref(&self) -> Option<&L> {
         self.inner.as_ref()
     }
@@ -462,10 +466,12 @@ impl<L> LeaseSlot<L> {
 #[cfg(any(test, debug_assertions, kani))]
 impl<L> Drop for LeaseSlot<L> {
     fn drop(&mut self) {
-        assert!(
-            self.inner.is_none(),
-            "LeaseSlot dropped while occupied — call take_for_reap() before dropping"
-        );
+        if let Some(v) = self.inner.take() {
+            // Disarm any inner linear drop-bomb before panicking so dropping an occupied
+            // `LeaseSlot<Bomb>` unwinds cleanly instead of double-panicking (`SIGABRT`).
+            core::mem::forget(v);
+            panic!("LeaseSlot dropped while occupied — call take_for_reap() before dropping");
+        }
     }
 }
 

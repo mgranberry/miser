@@ -1017,3 +1017,69 @@ fn packed_struct_size_budgets() {
     assert!(size_of::<PersistentConfigStore>() <= 24);
     assert!(size_of::<ScavengeSession<'_>>() <= 320);
 }
+
+#[test]
+#[should_panic(expected = "LeaseSlot dropped while occupied")]
+fn lease_slot_occupied_inner_drop_bomb_unwinds_without_double_panic() {
+    use crate::lease::LeaseSlot;
+
+    struct InnerDropBomb;
+    impl Drop for InnerDropBomb {
+        fn drop(&mut self) {
+            panic!("inner drop-bomb must not double-panic during LeaseSlot unwind");
+        }
+    }
+
+    let mut slot = LeaseSlot::empty();
+    assert!(slot.is_empty());
+    assert!(slot.install_empty(InnerDropBomb).is_ok());
+    assert!(!slot.is_empty() && slot.is_occupied());
+    drop(slot);
+}
+
+#[test]
+fn deadline_slot_handoff_returns_to_idle_and_coalesces_earliest_retry() {
+    use crate::handoff::SleepHold;
+    use crate::timer::DeadlineSlot;
+
+    let mut slot: DeadlineSlot<u8> = DeadlineSlot::new();
+    let mut emitted = [None; 4];
+    let mut emit_idx = 0usize;
+
+    // 1. Accepted handoff returns to Idle immediately (never leaves stale Armed behind).
+    assert!(slot.arm_handoff(100, 200, 1, |at, k| {
+        emitted[emit_idx] = Some((at, k));
+        emit_idx += 1;
+        true
+    }));
+    assert!(slot.is_idle());
+    assert_eq!(slot.sleep_hold(), SleepHold::Idle);
+
+    // 2. Subsequent handoff at a later or equal deadline is NOT suppressed by stale Armed!
+    assert!(slot.arm_earlier_handoff(110, 250, 2, |at, k| {
+        emitted[emit_idx] = Some((at, k));
+        emit_idx += 1;
+        true
+    }));
+    assert!(slot.is_idle());
+    assert_eq!(emitted[0], Some((200, 1)));
+    assert_eq!(emitted[1], Some((250, 2)));
+
+    // 3. Backpressure rejection retains Retry (HoldWarmSram) and coalesces earliest deadline.
+    assert!(!slot.arm_handoff(120, 400, 3, |_, _| false));
+    assert!(slot.is_retry_pending());
+    assert_eq!(slot.sleep_hold(), SleepHold::HoldWarmSram);
+    assert!(!slot.arm_earlier_handoff(125, 300, 4, |_, _| false));
+    assert_eq!(slot.retry_at_ms(), Some(300));
+    assert_eq!(slot.key(), Some(4));
+
+    // 4. poll_handoff delivers the earliest coalesced deadline and returns to Idle.
+    let hold = slot.poll_handoff(130, |at, k| {
+        emitted[emit_idx] = Some((at, k));
+        emit_idx += 1;
+        true
+    });
+    assert_eq!(hold, SleepHold::Idle);
+    assert!(slot.is_idle());
+    assert_eq!(emitted[2], Some((300, 4)));
+}
