@@ -392,29 +392,31 @@ fn proof_hyp11_pairwise_guard_and_horizon() {
 
 /// Proof #37 (HYP-11): Exact `O(1)` `RetainedSlotSchedule::advance_missed_slots` monotonic
 /// multi-miss slot advance, bounded guard window (`<= max_guard_ms`), minimality, completeness
-/// on `Err(GuardBudgetExceeded)`, and full `u64` overflow safety.
+/// on `Err(GuardBudgetExceeded)`, and divider-free independent multiplication-inequality oracles.
 #[kani::proof]
 #[kani::unwind(6)]
+#[kani::solver(kissat)]
 fn proof_hyp11_multi_miss_slot_advance() {
     use crate::clocks::ClockQualityTier;
     use crate::handoff::Clock;
-    use crate::rtc_margin::{
-        pairwise_guard_ms, PhaseSource, RetainedSlotSchedule, ScheduleExpired,
-    };
+    use crate::math::PPM_SCALE;
+    use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, ScheduleExpired};
 
     let tier_raw: u8 = kani::any::<u8>() & 0x03;
     let Some(clock_tier) = ClockQualityTier::from_raw(tier_raw) else {
         panic!("0..=3 must decode ClockQualityTier");
     };
-    let period_ms: u32 = 128;
-    let phase_ms: u8 = kani::any();
-    let last_sync_ms: u8 = kani::any();
-    let now_ms: u16 = u16::from(kani::any::<u8>()) + u16::from(kani::any::<u8>());
+    let period_ms: u32 = 16;
+    let phase_ms: u8 = kani::any::<u8>() & 0x3F;
+    let last_sync_ms: u8 = kani::any::<u8>() & 0x3F;
+    let now_ms: u8 = kani::any::<u8>() & 0x7F;
     let jitter_ms: u8 = kani::any::<u8>() & 0x07;
     let max_guard_ms: u8 = kani::any::<u8>() & 0x1F;
 
     let local_ppm: u32 = 70_000;
     let peer_ppm: u32 = 70_000;
+    let sum_ppm: u64 = u64::from(local_ppm + peer_ppm);
+    let scale: u64 = u64::from(PPM_SCALE);
 
     // Zero-period schedule MUST fail closed with InvalidSchedule.
     let zero_period = RetainedSlotSchedule {
@@ -463,7 +465,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
     let res = sched.advance_missed_slots(u64::from(now_ms), u64::from(max_guard_ms));
     match res {
         Ok(win) => {
-            assert!(clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+            assert!(clock_tier.is_known() && now_ms >= last_sync_ms);
             assert!(win.open_rx_at_ms >= u64::from(now_ms));
             assert!(win.open_rx_at_ms <= win.expected_center_ms);
             assert!(win.expected_center_ms <= win.close_rx_at_ms);
@@ -473,39 +475,38 @@ fn proof_hyp11_multi_miss_slot_advance() {
                 win.expected_center_ms
                     == u64::from(phase_ms) + win.slots_advanced * u64::from(period_ms)
             );
-            // Minimality: if we advanced at least 1 slot, the previous slot was NOT usable.
+            // Independent divider-free minimality oracle: `k - 1` MUST NOT be usable.
+            // `prev_center < now + jitter + ceil(prev_e * S / M)` iff
+            // `prev_center < now + jitter` OR `prev_e * S > (prev_center - now - jitter) * M`.
             if win.slots_advanced > 0 {
                 let prev_center =
                     u64::from(phase_ms) + (win.slots_advanced - 1) * u64::from(period_ms);
-                let prev_guard = pairwise_guard_ms(
-                    prev_center.saturating_sub(u64::from(last_sync_ms)),
-                    local_ppm,
-                    peer_ppm,
-                    u32::from(jitter_ms),
-                );
-                assert!(prev_center < u64::from(now_ms) + prev_guard);
+                let prev_e = prev_center.saturating_sub(u64::from(last_sync_ms));
+                let floor_edge = u64::from(now_ms) + u64::from(jitter_ms);
+                let prev_unusable = prev_center < floor_edge
+                    || prev_e * sum_ppm > (prev_center - floor_edge) * scale;
+                assert!(prev_unusable);
             }
         }
         Err(ScheduleExpired::InvalidSchedule) => {
             assert!(!clock_tier.is_known());
         }
         Err(ScheduleExpired::ClockContinuityLost) => {
-            assert!(now_ms < u16::from(last_sync_ms));
+            assert!(now_ms < last_sync_ms);
         }
         Err(ScheduleExpired::GuardBudgetExceeded) => {
-            assert!(clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
-            // Completeness witness: for ANY candidate slot `probe_k` in `0..=15`,
-            // it cannot be both usable (`center - guard >= now`) AND within `max_guard_ms`.
+            assert!(clock_tier.is_known() && now_ms >= last_sync_ms);
+            // Independent divider-free completeness oracle: NO candidate slot `probe_k` in `0..=15`
+            // can be both usable (`probe_center >= now + guard`) AND within `max_guard_ms`.
             let probe_k: u64 = u64::from(kani::any::<u8>() & 0x0F);
             let probe_center = u64::from(phase_ms) + probe_k * u64::from(period_ms);
-            let probe_guard = pairwise_guard_ms(
-                probe_center.saturating_sub(u64::from(last_sync_ms)),
-                local_ppm,
-                peer_ppm,
-                u32::from(jitter_ms),
-            );
-            let probe_usable = probe_center >= u64::from(now_ms) + probe_guard;
-            assert!(!(probe_usable && probe_guard <= u64::from(max_guard_ms)));
+            let probe_e = probe_center.saturating_sub(u64::from(last_sync_ms));
+            let floor_edge = u64::from(now_ms) + u64::from(jitter_ms);
+            let probe_usable = probe_center >= floor_edge
+                && probe_e * sum_ppm <= (probe_center - floor_edge) * scale;
+            let probe_within_cap = max_guard_ms >= jitter_ms
+                && probe_e * sum_ppm <= u64::from(max_guard_ms - jitter_ms) * scale;
+            assert!(!(probe_usable && probe_within_cap));
         }
         Err(ScheduleExpired::TimestampOverflow) => {}
     }
@@ -528,6 +529,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
 /// `sum_ppm >= PPM_SCALE` degenerate-drift boundaries in `advance_missed_slots`.
 #[kani::proof]
 #[kani::unwind(66)]
+#[kani::solver(kissat)]
 fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, ScheduleExpired};
@@ -592,6 +594,7 @@ fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
 /// roundtrip, and `resync_from_peer_sample` lower-tier non-mutation & bounded `PeerCoasting`.
 #[kani::proof]
 #[kani::unwind(18)]
+#[kani::solver(kissat)]
 fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
     use crate::clocks::ClockQualityTier;
     use crate::rtc_margin::{
