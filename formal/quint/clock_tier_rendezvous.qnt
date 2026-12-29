@@ -215,7 +215,8 @@ module clock_tier_rendezvous {
     lastAction' = ActPeerPullIgnoredLower,
   }
 
-  // Peer sample from equal tier averages half the signed error clamped to ±MAX_STEP_MS.
+  // Peer sample from equal tier averages half the signed error clamped to ±MAX_STEP_MS
+  // without resetting `lastSyncMs` (peer trims never collapse the coasting drift horizon).
   action peerPullEqualAvg(offsetMs: int): bool = {
     val peerSlot = now + offsetMs
     val rawErr = signedPhaseErr(peerSlot, phaseMs)
@@ -227,7 +228,7 @@ module clock_tier_rendezvous {
       now' = now,
       epochId' = epochId,
       phaseMs' = phaseMs + step,
-      lastSyncMs' = now,
+      lastSyncMs' = lastSyncMs,
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = SrcPeerCoasting,
@@ -243,19 +244,21 @@ module clock_tier_rendezvous {
     }
   }
 
-  // Peer sample from strictly higher tier pulls full signed error clamped to ±MAX_STEP_MS.
+  // Peer sample from strictly higher tier pulls full signed error clamped to ±MAX_STEP_MS
+  // without resetting `lastSyncMs`.
   action peerPullHigherFull(peerTier: ClockTier, offsetMs: int): bool = {
     val peerSlot = now + offsetMs
     val rawErr = signedPhaseErr(peerSlot, phaseMs)
     val step = clampInt(rawErr, -MAX_STEP_MS, MAX_STEP_MS)
     all {
       schedState == SchedLocked,
+      localTier != TierUnknown,
       tierRank(peerTier) > tierRank(localTier),
       pulls < MAX_PULLS,
       now' = now,
       epochId' = epochId,
       phaseMs' = phaseMs + step,
-      lastSyncMs' = now,
+      lastSyncMs' = lastSyncMs,
       localTier' = localTier,
       peerPpm' = peerPpm,
       phaseSource' = SrcPeerCoasting,
@@ -292,21 +295,34 @@ module clock_tier_rendezvous {
     lastAction' = ActAnchorResync,
   }
 
-  action step = {
-    nondet sleepMs = oneOf(Set(1000, 3000, 5000))
-    nondet k = oneOf(Set(1, 2, 3, 4, 5, 6))
-    nondet peerTier = oneOf(Set(TierUnknown, TierUncalRc, TierCalRc, TierXtal32k))
-    nondet offsetMs = oneOf(Set(-24, 24))
-    nondet nextTier = oneOf(Set(TierCalRc, TierXtal32k))
-    any {
-      wakeAdvanceOk(sleepMs, k),
-      wakeGuardExceeded(sleepMs),
-      wakeClockLost,
-      peerPullIgnoredLower(peerTier),
-      peerPullEqualAvg(offsetMs),
-      peerPullHigherFull(peerTier, offsetMs),
-      anchorResync(nextTier),
-    }
+  action step = any {
+    {
+      nondet sleepMs = oneOf(Set(1000, 3000, 5000))
+      nondet k = oneOf(Set(1, 2, 3, 4, 5, 6))
+      wakeAdvanceOk(sleepMs, k)
+    },
+    {
+      nondet sleepMs = oneOf(Set(1000, 3000, 5000))
+      wakeGuardExceeded(sleepMs)
+    },
+    wakeClockLost,
+    {
+      nondet peerTier = oneOf(Set(TierUnknown, TierUncalRc, TierCalRc))
+      peerPullIgnoredLower(peerTier)
+    },
+    {
+      nondet offsetMs = oneOf(Set(-24, 24))
+      peerPullEqualAvg(offsetMs)
+    },
+    {
+      nondet peerTier = oneOf(Set(TierCalRc, TierXtal32k))
+      nondet offsetMs = oneOf(Set(-24, 24))
+      peerPullHigherFull(peerTier, offsetMs)
+    },
+    {
+      nondet nextTier = oneOf(Set(TierCalRc, TierXtal32k))
+      anchorResync(nextTier)
+    },
   }
 
   val inv_window_bounds =

@@ -225,6 +225,35 @@ pub const fn mul_div_ceil_u64_by_u32(a: u64, mul: u32, denom: u32) -> Option<u64
     Some(q.saturating_mul(m).saturating_add(rem_q))
 }
 
+/// Exact checked `ceil(a * mul / denom)` over the full `u64 × u32 × u32` domain
+/// with zero `u128` arithmetic and zero 64-bit division libcalls.
+///
+/// Returns `None` when `denom == 0` or the exact ceiling quotient exceeds `u64::MAX`.
+#[inline]
+pub const fn checked_mul_div_ceil_u64_by_u32(a: u64, mul: u32, denom: u32) -> Option<u64> {
+    if denom == 0 {
+        return None;
+    }
+    if a == 0 || mul == 0 {
+        return Some(0);
+    }
+    let d = denom as u64;
+    let m = mul as u64;
+    if a < d {
+        return div_ceil_u64(a * m, d);
+    }
+    let Some((q, r)) = div_rem_u64(a, d) else {
+        return None;
+    };
+    let Some(rem_q) = div_ceil_u64(r * m, d) else {
+        return None;
+    };
+    let Some(hi) = q.checked_mul(m) else {
+        return None;
+    };
+    hi.checked_add(rem_q)
+}
+
 /// Exact saturating `ceil(value * ppm / 1_000_000)` with zero `u128` arithmetic and
 /// zero 64-bit division libcalls.
 ///

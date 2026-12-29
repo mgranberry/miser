@@ -1345,7 +1345,54 @@ fn hyp11_math_clock_tier_multi_miss_advance_and_ergonomics_hoists() {
         }
     );
     assert_eq!(sched.phase_ms, 1_012);
+    assert_eq!(sched.last_sync_ms, 1_000); // peer trim never resets coasting horizon
     assert_eq!(sched.phase_source, PhaseSource::PeerCoasting);
+
+    // Carbon review #1: exact O(1) multi-miss advance on 140_000 ppm UncalibratedRc schedule
+    let uncal = RetainedSlotSchedule {
+        epoch_id: 1,
+        phase_ms: 0,
+        period_ms: 1,
+        last_sync_ms: 0,
+        local_ppm: 70_000,
+        peer_ppm: 70_000,
+        jitter_floor_ms: 10_000,
+        clock_tier: ClockQualityTier::UncalibratedRc,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+    let uncal_win = uncal.advance_missed_slots(0, 20_000).unwrap();
+    assert_eq!(uncal_win.slots_advanced, 11_628);
+    assert_eq!(uncal_win.expected_center_ms, 11_628);
+    assert_eq!(uncal_win.guard_ms, 11_628);
+    assert_eq!(uncal_win.open_rx_at_ms, 0);
+
+    // Carbon review #2b & #2c: local Unknown tier ignored; negative step near phase_ms == 0 preserves lattice mod period
+    let mut unknown_sched = RetainedSlotSchedule {
+        clock_tier: ClockQualityTier::Unknown,
+        ..sched
+    };
+    let unknown_before = unknown_sched;
+    assert_eq!(
+        unknown_sched.resync_from_peer_sample(4_024, 0, 0, ClockQualityTier::Xtal32k, 15),
+        PhasePullOutcome::IgnoredLowerTier
+    );
+    assert_eq!(unknown_sched, unknown_before);
+
+    let mut near_zero = RetainedSlotSchedule {
+        phase_ms: 5,
+        period_ms: 1_000,
+        last_sync_ms: 0,
+        ..sched
+    };
+    assert_eq!(
+        near_zero.resync_from_peer_sample(993, 0, 0, ClockQualityTier::Xtal32k, 15),
+        PhasePullOutcome::Applied {
+            applied_step_ms: -12,
+            source: PhaseSource::PeerCoasting,
+        }
+    );
+    assert_eq!(near_zero.phase_ms, 993);
+    assert_eq!(near_zero.last_sync_ms, 0);
 
     // 4. WakeScheduler::cancel clears only the target hook's queued state
     let mut ws = WakeScheduler::<2>::new(5_000, 100);

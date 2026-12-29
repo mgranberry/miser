@@ -5,8 +5,8 @@
 pub use crate::clocks::ClockQualityTier;
 use crate::handoff::{Clock, Elapsed};
 use crate::math::{
-    div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64, mul_div_floor_u64_by_u32,
-    mul_ppm_ceil_u64, PPM_SCALE,
+    checked_mul_div_ceil_u64_by_u32, div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64,
+    mul_div_floor_u64_by_u32, mul_ppm_ceil_u64, PPM_SCALE,
 };
 use crate::retention::{RetentionError, RtcBlockTag, RtcRetentionSlot, RtcStorable};
 
@@ -510,7 +510,6 @@ pub const RTC_SLOT_SCHEDULE_PAYLOAD_WORDS: usize = 10;
 pub const RTC_SLOT_SCHEDULE_RETENTION_WORDS: usize =
     RtcRetentionSlot::<RTC_SLOT_SCHEDULE_PAYLOAD_WORDS>::TOTAL_WORDS;
 const SLOT_SCHEDULE_RETENTION_VERSION: u8 = 1;
-const MAX_SLOT_ADVANCE_ITERS: u8 = 4;
 
 /// Compute the pairwise half-width RX guard window in milliseconds:
 /// `ceil(elapsed_ms * (local_ppm + peer_ppm) / 1_000_000) + jitter_floor_ms`.
@@ -653,8 +652,11 @@ impl RetainedSlotSchedule {
     /// `now_ms` whose widened `[center - guard, center + guard]` window has not already started
     /// (`open_rx_at_ms >= now_ms`) and satisfies `guard <= max_guard_ms`.
     ///
-    /// Fails closed with [`ScheduleExpired`] on invalid schedule parameters, backward clock,
-    /// drift exceeding `max_guard_ms`, or `u64` timestamp overflow.
+    /// Computes the exact minimum slot in `O(1)` using the exact integer identity
+    /// `E - ceil(E * S / M) == floor(E * (M - S) / M)` for `E = center - last_sync_ms >= 0`,
+    /// `M = 1_000_000`, `S = local_ppm + peer_ppm`. Fails closed with [`ScheduleExpired`] on
+    /// invalid schedule parameters, backward clock, drift exceeding `max_guard_ms`, or `u64`
+    /// timestamp overflow.
     pub fn advance_missed_slots(
         &self,
         now_ms: u64,
@@ -667,28 +669,39 @@ impl RetainedSlotSchedule {
             return Err(ScheduleExpired::ClockContinuityLost);
         }
 
-        let guard_now = pairwise_guard_ms(
-            now_ms - self.last_sync_ms,
-            self.local_ppm,
-            self.peer_ppm,
-            self.jitter_floor_ms,
-        );
-        if guard_now > max_guard_ms {
-            return Err(ScheduleExpired::GuardBudgetExceeded);
-        }
-
         let period = u64::from(self.period_ms);
-        let mut min_center = now_ms
-            .checked_add(guard_now)
-            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        let sum_ppm = self.local_ppm.saturating_add(self.peer_ppm);
+        let elapsed_now = now_ms - self.last_sync_ms;
 
-        let mut iter = 0u8;
-        while iter < MAX_SLOT_ADVANCE_ITERS {
-            let k = if self.phase_ms >= min_center {
+        if sum_ppm >= PPM_SCALE {
+            if elapsed_now > 0 || self.jitter_floor_ms > 0 {
+                return Err(ScheduleExpired::GuardBudgetExceeded);
+            }
+            if sum_ppm > PPM_SCALE {
+                // Only `center == last_sync_ms` (`E == 0`) satisfies `center - guard >= now_ms`.
+                if self.phase_ms > self.last_sync_ms {
+                    return Err(ScheduleExpired::GuardBudgetExceeded);
+                }
+                let diff = self.last_sync_ms - self.phase_ms;
+                let (k, rem) = div_rem_u64(diff, period).ok_or(ScheduleExpired::InvalidSchedule)?;
+                if rem != 0 {
+                    return Err(ScheduleExpired::GuardBudgetExceeded);
+                }
+                return Ok(NextWakeWindow {
+                    slots_advanced: k,
+                    open_rx_at_ms: self.last_sync_ms,
+                    expected_center_ms: self.last_sync_ms,
+                    close_rx_at_ms: self.last_sync_ms,
+                    guard_ms: 0,
+                });
+            }
+            // `sum_ppm == PPM_SCALE`, `now_ms == last_sync_ms`, `jitter_floor_ms == 0`:
+            // every `center >= last_sync_ms` has `guard == center - last_sync_ms` and `open == now_ms`.
+            let k = if self.phase_ms >= self.last_sync_ms {
                 0
             } else {
-                let delta = min_center - self.phase_ms;
-                div_ceil_u64(delta, period).ok_or(ScheduleExpired::InvalidSchedule)?
+                div_ceil_u64(self.last_sync_ms - self.phase_ms, period)
+                    .ok_or(ScheduleExpired::InvalidSchedule)?
             };
             let advance = k
                 .checked_mul(period)
@@ -697,40 +710,67 @@ impl RetainedSlotSchedule {
                 .phase_ms
                 .checked_add(advance)
                 .ok_or(ScheduleExpired::TimestampOverflow)?;
-            let guard = pairwise_guard_ms(
-                center.saturating_sub(self.last_sync_ms),
-                self.local_ppm,
-                self.peer_ppm,
-                self.jitter_floor_ms,
-            );
+            let guard = center - self.last_sync_ms;
             if guard > max_guard_ms {
                 return Err(ScheduleExpired::GuardBudgetExceeded);
             }
-            if let Some(open_rx_at_ms) = center.checked_sub(guard) {
-                if open_rx_at_ms >= now_ms {
-                    let close_rx_at_ms = center
-                        .checked_add(guard)
-                        .ok_or(ScheduleExpired::TimestampOverflow)?;
-                    return Ok(NextWakeWindow {
-                        slots_advanced: k,
-                        open_rx_at_ms,
-                        expected_center_ms: center,
-                        close_rx_at_ms,
-                        guard_ms: guard,
-                    });
-                }
-            }
-            let next_min = now_ms
+            let close_rx_at_ms = center
                 .checked_add(guard)
                 .ok_or(ScheduleExpired::TimestampOverflow)?;
-            if next_min <= min_center {
-                return Err(ScheduleExpired::GuardBudgetExceeded);
-            }
-            min_center = next_min;
-            iter += 1;
+            return Ok(NextWakeWindow {
+                slots_advanced: k,
+                open_rx_at_ms: self.last_sync_ms,
+                expected_center_ms: center,
+                close_rx_at_ms,
+                guard_ms: guard,
+            });
         }
 
-        Err(ScheduleExpired::GuardBudgetExceeded)
+        // Exact O(1) bound for `sum_ppm < PPM_SCALE`:
+        // `center - guard(center) >= now_ms` iff `E >= ceil((elapsed_now + jitter) * M / (M - S))`.
+        let target = elapsed_now
+            .checked_add(u64::from(self.jitter_floor_ms))
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        let e_min = checked_mul_div_ceil_u64_by_u32(target, PPM_SCALE, PPM_SCALE - sum_ppm)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        let min_center = self
+            .last_sync_ms
+            .checked_add(e_min)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+
+        let k = if self.phase_ms >= min_center {
+            0
+        } else {
+            div_ceil_u64(min_center - self.phase_ms, period)
+                .ok_or(ScheduleExpired::InvalidSchedule)?
+        };
+        let advance = k
+            .checked_mul(period)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        let center = self
+            .phase_ms
+            .checked_add(advance)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        let guard = pairwise_guard_ms(
+            center - self.last_sync_ms,
+            self.local_ppm,
+            self.peer_ppm,
+            self.jitter_floor_ms,
+        );
+        if guard > max_guard_ms {
+            return Err(ScheduleExpired::GuardBudgetExceeded);
+        }
+        let open_rx_at_ms = center - guard;
+        let close_rx_at_ms = center
+            .checked_add(guard)
+            .ok_or(ScheduleExpired::TimestampOverflow)?;
+        Ok(NextWakeWindow {
+            slots_advanced: k,
+            open_rx_at_ms,
+            expected_center_ms: center,
+            close_rx_at_ms,
+            guard_ms: guard,
+        })
     }
 
     /// Validate a [`Clock`] wake sample against `self.epoch_id` and advance to the first usable
@@ -769,13 +809,17 @@ impl RetainedSlotSchedule {
 
     /// Apply a bounded clock-tier phase pull from a received peer frame.
     ///
-    /// - Ignores samples from `ClockQualityTier::Unknown` or any tier strictly lower than
-    ///   `self.clock_tier` (e.g. `Xtal32k` ignores `CalibratedRc` and `UncalibratedRc`) without
-    ///   mutating `self`.
+    /// - Ignores samples when `period_ms == 0`, either local or peer tier is
+    ///   [`ClockQualityTier::Unknown`], or `peer_tier < self.clock_tier` (e.g. `Xtal32k`
+    ///   ignores `CalibratedRc` and `UncalibratedRc`) without mutating `self`.
     /// - Averages half the signed phase error for equal tiers (`peer_tier == self.clock_tier`),
     ///   or pulls full error for strictly higher tiers (`peer_tier > self.clock_tier`), clamped
     ///   to `±max_step_ms`.
-    /// - Always records [`PhaseSource::PeerCoasting`] (never [`PhaseSource::AuthoritativeAnchor`]).
+    /// - Preserves `self.last_sync_ms` (a clamped or averaged peer phase trim never resets the
+    ///   coasting drift horizon or collapses the next slot's guard window) and always records
+    ///   [`PhaseSource::PeerCoasting`] (never [`PhaseSource::AuthoritativeAnchor`]).
+    /// - Preserves exact periodic lattice congruence modulo `period_ms` even when `phase_ms`
+    ///   is near `0` and `applied_step_ms < 0`.
     pub fn resync_from_peer_sample(
         &mut self,
         rx_done_ms: u64,
@@ -784,7 +828,11 @@ impl RetainedSlotSchedule {
         peer_tier: ClockQualityTier,
         max_step_ms: u32,
     ) -> PhasePullOutcome {
-        if self.period_ms == 0 || !peer_tier.is_known() || peer_tier < self.clock_tier {
+        if self.period_ms == 0
+            || !self.clock_tier.is_known()
+            || !peer_tier.is_known()
+            || peer_tier < self.clock_tier
+        {
             return PhasePullOutcome::IgnoredLowerTier;
         }
 
@@ -821,11 +869,17 @@ impl RetainedSlotSchedule {
         self.phase_ms = if applied_step_ms >= 0 {
             self.phase_ms.saturating_add(applied_step_ms as u64)
         } else {
-            self.phase_ms.saturating_sub(applied_step_ms.unsigned_abs())
+            let sub = applied_step_ms.unsigned_abs();
+            if self.phase_ms >= sub {
+                self.phase_ms - sub
+            } else {
+                // Shift forward by the minimal multiple of `p` so the lattice moves by exact `applied_step_ms (mod p)`.
+                let deficit = sub - self.phase_ms;
+                let periods = div_ceil_u64(deficit, p).unwrap_or(1);
+                let lift = periods.saturating_mul(p);
+                self.phase_ms.saturating_add(lift).saturating_sub(sub)
+            }
         };
-        if rx_done_ms > self.last_sync_ms {
-            self.last_sync_ms = rx_done_ms;
-        }
         self.phase_source = PhaseSource::PeerCoasting;
 
         PhasePullOutcome::Applied {

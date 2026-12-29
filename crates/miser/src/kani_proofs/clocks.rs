@@ -10,13 +10,12 @@ use crate::rtc_margin::{
     RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM, RTC_MARGIN_PAYLOAD_WORDS,
 };
 
-/// Proof #10: `RtcMarginEstimator` 19-word retention bijection/corruption rejection,
-/// `observe_at` ppm clamping & wraparound gap reset, and `CalibratedGuardState` fencing.
+/// Proof #10a: `RtcMarginEstimator` 19-word retention payload decode validation &
+/// universal-index 608-bit bijection.
 #[kani::proof]
 #[kani::unwind(33)]
 #[kani::solver(kissat)]
-fn proof_rtc_margin_estimator_bounds_retention_and_calibrated_guard() {
-    // 1. 19-word retention payload decode validation & universal-index 608-bit bijection.
+fn proof_rtc_margin_retention_bijection() {
     let raw: [u32; RTC_MARGIN_PAYLOAD_WORDS] = kani::any();
     let cov = if kani::any() {
         Coverage::P99
@@ -43,15 +42,41 @@ fn proof_rtc_margin_estimator_bounds_retention_and_calibrated_guard() {
         assert!(raw[1] <= RC_STOCK_FALLBACK_PPM && raw[2] <= RC_STOCK_FALLBACK_PPM);
         assert!((raw[0] >> 24) == 0 && ((raw[0] >> 16) & 0xFF) < 8);
         assert!(raw[9] <= 8192 && raw[15] <= 8192);
-        // Universal witness over all 19 words avoids 76-byte memcmp loop unrolling!
+        // Universal witness over all 19 words avoids 76-byte memcmp loop unrolling.
         let reenc = est.encode_retention_payload();
         let w: usize = kani::any();
         kani::assume(w < RTC_MARGIN_PAYLOAD_WORDS);
         assert!(reenc[w] == raw[w]);
     }
 
-    // 2. Live Q19 observation bounds, timestamp wraparound gap reset, and retention roundtrip
-    // (retention intentionally clears transient pre-sleep previous_period/previous_ms).
+    kani::cover!(decoded.is_some(), "valid 19-word retention payload decoded");
+    kani::cover!(
+        decoded.is_none(),
+        "corrupt 19-word retention payload rejected"
+    );
+}
+
+/// Proof #10b: `RtcMarginEstimator` live Q19 `observe_at` ppm clamping, wraparound gap reset,
+/// retention roundtrip, and `CalibratedGuardState` generation fencing.
+#[kani::proof]
+#[kani::unwind(33)]
+#[kani::solver(kissat)]
+fn proof_rtc_margin_live_observe_and_calibrated_guard() {
+    let cov = if kani::any() {
+        Coverage::P99
+    } else {
+        Coverage::P999
+    };
+    let conf = if kani::any() {
+        Confidence::C95
+    } else {
+        Confidence::C99
+    };
+    let policy = RtcPolicy {
+        coverage: cov,
+        confidence: conf,
+    };
+
     let mut live = RtcMarginEstimator::new(policy);
     let new_q19: u32 = kani::any();
     let t0: u32 = kani::any();
@@ -72,7 +97,7 @@ fn proof_rtc_margin_estimator_bounds_retention_and_calibrated_guard() {
     };
     assert!(restored.estimate() == live.estimate() && restored.effective_ppm() == eff2);
 
-    // 3. CalibratedGuardState generation-fenced staging, refresh, hard expiry, and retry.
+    // CalibratedGuardState generation-fenced staging, refresh, hard expiry, and retry.
     let mut guard = CalibratedGuardState::new();
     let t_req: u64 = kani::any();
     let t_now: u64 = kani::any();
@@ -100,7 +125,6 @@ fn proof_rtc_margin_estimator_bounds_retention_and_calibrated_guard() {
         }
     }
 
-    kani::cover!(decoded.is_some(), "valid 19-word retention payload decoded");
     kani::cover!(
         idle && gen1 != gen0 && t_now.saturating_sub(t_req) < CALIBRATED_GUARD_HARD_EXPIRY_US,
         "staged RC guard promoted on generation advance"
@@ -238,7 +262,8 @@ fn proof_ble_sleep_clock_unclamped_rc_retention_and_idle_policy() {
 #[kani::unwind(18)]
 fn proof_math_restoring_div_exact() {
     use crate::math::{
-        div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64, div_rem_u64_restoring,
+        div_ceil_bounded_u16, div_ceil_bounded_u16_by_u32, div_ceil_u64, div_rem_u64,
+        div_rem_u64_restoring,
     };
 
     // 1. Direct proof of pure shift-and-subtract `div_rem_u64_restoring` (exhaustive 8-bit domain).
@@ -274,10 +299,13 @@ fn proof_math_restoring_div_exact() {
         }
     }
 
-    // 3. Full 64-bit `u64::MAX` & `> u32::MAX` boundary checks.
+    // 3. Full 64-bit `u64::MAX` & `> u32::MAX` boundary checks (including `div_ceil_bounded_u16`).
     assert!(div_rem_u64(u64::MAX, u64::MAX) == Some((1, 0)));
     assert!(div_ceil_u64(u64::MAX, 1u64 << 63) == Some(2));
     assert!(div_rem_u64_restoring((1u64 << 33) + 7, 1u64 << 32) == Some((2, 7)));
+    assert!(div_ceil_bounded_u16(u64::from(bn), u64::from(bd), u16::from(max_q)) == bq);
+    assert!(div_ceil_bounded_u16(u64::MAX, 1u64 << 50, 10).is_none());
+    assert!(div_ceil_bounded_u16(u64::MAX, 1u64 << 62, 4) == Some(4));
 
     kani::cover!(d8 == 0, "div_rem_u64_restoring zero denom");
     kani::cover!(
@@ -362,10 +390,11 @@ fn proof_hyp11_pairwise_guard_and_horizon() {
     kani::cover!(u64::from(jf) > mg, "jitter floor exceeds max guard");
 }
 
-/// Proof #37 (HYP-11): `RetainedSlotSchedule::advance_missed_slots` monotonic multi-miss slot
-/// advance, bounded guard window (`<= max_guard_ms`), minimality, and fail-closed expiry.
+/// Proof #37 (HYP-11): Exact `O(1)` `RetainedSlotSchedule::advance_missed_slots` monotonic
+/// multi-miss slot advance, bounded guard window (`<= max_guard_ms`), minimality, completeness
+/// on `Err(GuardBudgetExceeded)`, and full `u64` overflow safety.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(6)]
 fn proof_hyp11_multi_miss_slot_advance() {
     use crate::clocks::ClockQualityTier;
     use crate::handoff::Clock;
@@ -384,8 +413,8 @@ fn proof_hyp11_multi_miss_slot_advance() {
     let jitter_ms: u8 = kani::any::<u8>() & 0x07;
     let max_guard_ms: u8 = kani::any::<u8>() & 0x1F;
 
-    let local_ppm: u32 = 5_000;
-    let peer_ppm: u32 = 5_000;
+    let local_ppm: u32 = 70_000;
+    let peer_ppm: u32 = 70_000;
 
     // Zero-period schedule MUST fail closed with InvalidSchedule.
     let zero_period = RetainedSlotSchedule {
@@ -434,7 +463,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
     let res = sched.advance_missed_slots(u64::from(now_ms), u64::from(max_guard_ms));
     match res {
         Ok(win) => {
-            assert!(period_ms > 0 && clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+            assert!(clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
             assert!(win.open_rx_at_ms >= u64::from(now_ms));
             assert!(win.open_rx_at_ms <= win.expected_center_ms);
             assert!(win.expected_center_ms <= win.close_rx_at_ms);
@@ -444,6 +473,7 @@ fn proof_hyp11_multi_miss_slot_advance() {
                 win.expected_center_ms
                     == u64::from(phase_ms) + win.slots_advanced * u64::from(period_ms)
             );
+            // Minimality: if we advanced at least 1 slot, the previous slot was NOT usable.
             if win.slots_advanced > 0 {
                 let prev_center =
                     u64::from(phase_ms) + (win.slots_advanced - 1) * u64::from(period_ms);
@@ -457,13 +487,25 @@ fn proof_hyp11_multi_miss_slot_advance() {
             }
         }
         Err(ScheduleExpired::InvalidSchedule) => {
-            assert!(period_ms == 0 || !clock_tier.is_known());
+            assert!(!clock_tier.is_known());
         }
         Err(ScheduleExpired::ClockContinuityLost) => {
             assert!(now_ms < u16::from(last_sync_ms));
         }
         Err(ScheduleExpired::GuardBudgetExceeded) => {
-            assert!(period_ms > 0 && clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+            assert!(clock_tier.is_known() && now_ms >= u16::from(last_sync_ms));
+            // Completeness witness: for ANY candidate slot `probe_k` in `0..=15`,
+            // it cannot be both usable (`center - guard >= now`) AND within `max_guard_ms`.
+            let probe_k: u64 = u64::from(kani::any::<u8>() & 0x0F);
+            let probe_center = u64::from(phase_ms) + probe_k * u64::from(period_ms);
+            let probe_guard = pairwise_guard_ms(
+                probe_center.saturating_sub(u64::from(last_sync_ms)),
+                local_ppm,
+                peer_ppm,
+                u32::from(jitter_ms),
+            );
+            let probe_usable = probe_center >= u64::from(now_ms) + probe_guard;
+            assert!(!(probe_usable && probe_guard <= u64::from(max_guard_ms)));
         }
         Err(ScheduleExpired::TimestampOverflow) => {}
     }
@@ -480,6 +522,70 @@ fn proof_hyp11_multi_miss_slot_advance() {
         res == Err(ScheduleExpired::InvalidSchedule),
         "fail-closed on Unknown tier or zero period"
     );
+}
+
+/// Proof #38 (HYP-11): Full `u64::MAX` timestamp-overflow fail-closed safety and
+/// `sum_ppm >= PPM_SCALE` degenerate-drift boundaries in `advance_missed_slots`.
+#[kani::proof]
+#[kani::unwind(66)]
+fn proof_hyp11_slot_advance_u64_overflow_and_high_ppm() {
+    use crate::clocks::ClockQualityTier;
+    use crate::rtc_margin::{PhaseSource, RetainedSlotSchedule, ScheduleExpired};
+
+    // 1. Full u64 timestamp-overflow fail-closed check near u64::MAX (zero panics).
+    let delta: u8 = kani::any();
+    let near_max = RetainedSlotSchedule {
+        epoch_id: 7,
+        phase_ms: u64::MAX - u64::from(delta),
+        period_ms: 100,
+        last_sync_ms: 0,
+        local_ppm: 70_000,
+        peer_ppm: 70_000,
+        jitter_floor_ms: 5,
+        clock_tier: ClockQualityTier::UncalibratedRc,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+    assert!(
+        near_max.advance_missed_slots(u64::MAX - u64::from(delta), u64::MAX)
+            == Err(ScheduleExpired::TimestampOverflow)
+    );
+
+    // 2. Degenerate `sum_ppm >= PPM_SCALE` boundaries.
+    let s_eq = RetainedSlotSchedule {
+        epoch_id: 1,
+        phase_ms: 100,
+        period_ms: 50,
+        last_sync_ms: 100,
+        local_ppm: 500_000,
+        peer_ppm: 500_000,
+        jitter_floor_ms: 0,
+        clock_tier: ClockQualityTier::UncalibratedRc,
+        phase_source: PhaseSource::AuthoritativeAnchor,
+    };
+    let Ok(w_eq) = s_eq.advance_missed_slots(100, 10) else {
+        panic!("sum_ppm == PPM_SCALE at exact sync with 0 jitter must succeed");
+    };
+    assert!(w_eq.open_rx_at_ms == 100 && w_eq.guard_ms == 0);
+    assert!(s_eq.advance_missed_slots(101, 100) == Err(ScheduleExpired::GuardBudgetExceeded));
+
+    let s_gt = RetainedSlotSchedule {
+        local_ppm: 600_000,
+        peer_ppm: 600_000,
+        ..s_eq
+    };
+    let Ok(w_gt) = s_gt.advance_missed_slots(100, 10) else {
+        panic!("sum_ppm > PPM_SCALE at exact phase == last_sync with 0 jitter must succeed");
+    };
+    assert!(w_gt.open_rx_at_ms == 100 && w_gt.guard_ms == 0);
+    let s_gt_misaligned = RetainedSlotSchedule {
+        phase_ms: 101,
+        ..s_gt
+    };
+    assert!(
+        s_gt_misaligned.advance_missed_slots(100, 100) == Err(ScheduleExpired::GuardBudgetExceeded)
+    );
+
+    kani::cover!(delta > 0, "u64::MAX overflow fail-closed");
 }
 
 /// Proof #37 (HYP-11): `ClockQualityTier` dominance, `RetainedSlotSchedule` `RtcStorable`
@@ -554,7 +660,7 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
         u32::from(max_step_ms),
     );
 
-    if period_ms == 0 || !peer_tier.is_known() || peer_tier < clock_tier {
+    if period_ms == 0 || !clock_tier.is_known() || !peer_tier.is_known() || peer_tier < clock_tier {
         assert!(pull_out == PhasePullOutcome::IgnoredLowerTier);
         assert!(pull_sched == sched);
     } else {
@@ -567,6 +673,7 @@ fn proof_hyp11_slot_schedule_retention_and_peer_pull() {
         };
         assert!(source == PhaseSource::PeerCoasting);
         assert!(pull_sched.phase_source == PhaseSource::PeerCoasting);
+        assert!(pull_sched.last_sync_ms == sched.last_sync_ms);
         assert!(applied_step_ms >= -i64::from(max_step_ms));
         assert!(applied_step_ms <= i64::from(max_step_ms));
     }

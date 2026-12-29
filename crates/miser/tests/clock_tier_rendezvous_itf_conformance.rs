@@ -206,7 +206,6 @@ fn clock_tier_rendezvous_itf_conformance_replay() {
                     },
                     "step {step}"
                 );
-                sched.last_sync_ms = want_last_sync;
             }
             "ActPeerPullHigherFull" => {
                 let out = sched.resync_from_peer_sample(

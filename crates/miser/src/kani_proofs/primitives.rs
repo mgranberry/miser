@@ -143,6 +143,28 @@ fn proof_window_lease_atomic_open_rollback_and_pending_reap() {
     assert!(slot.install_empty(99) == Err(99));
     assert!(slot.take_for_reap() == Some(lease_token));
 
+    // Exercise ergonomic `WindowLease::open_until_with` (rejection preserves payload, busy check, clean close).
+    let mut win_with: WindowLease<u8, u16> = WindowLease::idle();
+    let res_with = win_with.open_until_with(until_ms, key, lease_token, |at, k| {
+        assert!(at == until_ms && k == key);
+        timer_ok
+    });
+    if !timer_ok {
+        assert!(res_with == Err((WindowOpenError::CloseTimerRejected, lease_token)));
+        assert!(win_with.is_idle());
+    } else {
+        assert!(res_with == Ok(()) && win_with.is_open() && win_with.lease() == Some(&lease_token));
+        assert!(
+            win_with.open_until_with(until_ms, bad_key, 99, |_, _| true)
+                == Err((WindowOpenError::Busy, 99))
+        );
+        assert!(win_with.close_if_due(until_ms, key, |l| {
+            assert!(l == lease_token);
+            Ok(())
+        }));
+        assert!(win_with.is_idle());
+    }
+
     let mut win: WindowLease<u8, u16> = WindowLease::idle();
     let mut open_called = false;
     let res = win.open_until(
