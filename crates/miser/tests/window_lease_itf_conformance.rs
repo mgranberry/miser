@@ -315,7 +315,38 @@ fn window_lease_itf_lease_slot_and_owner_helpers() {
     }));
     assert!(win.is_idle());
 
-    // PendingReap -> lease_mut() & force_close_infallible()
+    // PendingReap -> lease_mut() & force_close_infallible() & fits_span()
+    use miser::lease::WindowSpan;
+    let fit_span = WindowSpan {
+        start_ms: 40,
+        duration_ms: 15,
+        guard_ms: 5,
+    };
+    let over_span = WindowSpan {
+        start_ms: 40,
+        duration_ms: 15,
+        guard_ms: 6,
+    };
+    let at_deadline = WindowSpan {
+        start_ms: 60,
+        duration_ms: 0,
+        guard_ms: 0,
+    };
+    let dur_overflow = WindowSpan {
+        start_ms: u64::MAX - 1,
+        duration_ms: 2,
+        guard_ms: 0,
+    };
+    let guard_overflow = WindowSpan {
+        start_ms: u64::MAX - 2,
+        duration_ms: 1,
+        guard_ms: 2,
+    };
+    assert!(!win.fits_span(fit_span));
+    assert!(!at_deadline.fits_until(60));
+    assert!(!dur_overflow.fits_until(u64::MAX));
+    assert!(!guard_overflow.fits_until(u64::MAX));
+
     win.open_until::<()>(
         60,
         2,
@@ -326,7 +357,11 @@ fn window_lease_itf_lease_slot_and_owner_helpers() {
         },
     )
     .unwrap();
+    assert!(win.fits_span(fit_span));
+    assert!(!win.fits_span(over_span));
+    assert!(!win.fits_span(at_deadline));
     assert!(!win.force_close(Err));
+    assert!(!win.fits_span(fit_span));
     *win.lease_mut().unwrap() = 92;
     let mut reaped2 = None;
     win.force_close_infallible(|l| reaped2 = Some(l));

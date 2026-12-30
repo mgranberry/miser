@@ -2342,6 +2342,20 @@ fn window_span_fits_until_and_lease_fits_span() {
     };
     assert!(!over_by_one.fits_until(160));
 
+    // Zero-length span starting at or after until_ms is already due/closed -> false
+    assert!(!WindowSpan {
+        start_ms: 1_000,
+        duration_ms: 0,
+        guard_ms: 0,
+    }
+    .fits_until(1_000));
+    assert!(!WindowSpan {
+        start_ms: 1_001,
+        duration_ms: 0,
+        guard_ms: 0,
+    }
+    .fits_until(1_000));
+
     // 2. u64::MAX overflow in either addition fails closed
     assert!(!WindowSpan {
         start_ms: u64::MAX,

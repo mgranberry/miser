@@ -501,13 +501,17 @@ pub struct WindowSpan {
 }
 
 impl WindowSpan {
-    /// Returns `true` iff `start_ms + duration_ms + guard_ms` does not overflow `u64`
-    /// and the end timestamp `end_ms <= until_ms` (i.e. the half-open span
-    /// `[start_ms, end_ms)` fits completely within `[0, until_ms)`).
+    /// Returns `true` iff `start_ms < until_ms`, `start_ms + duration_ms + guard_ms` does not
+    /// overflow `u64`, and `end_ms <= until_ms` (i.e. the half-open span `[start_ms, end_ms)`
+    /// starts strictly before `until_ms` and finishes at or before `until_ms`).
     ///
-    /// Returns `false` on any `u64` addition overflow or if `end_ms > until_ms`.
+    /// Returns `false` if `start_ms >= until_ms`, on any `u64` addition overflow, or if
+    /// `end_ms > until_ms`.
     #[must_use]
     pub const fn fits_until(self, until_ms: u64) -> bool {
+        if self.start_ms >= until_ms {
+            return false;
+        }
         let Some(after_dur) = self.start_ms.checked_add(self.duration_ms) else {
             return false;
         };

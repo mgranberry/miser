@@ -268,7 +268,7 @@ fn proof_window_span_fits_until_and_lease_fits_span() {
 
     let sum_u128 =
         u128::from(span.start_ms) + u128::from(span.duration_ms) + u128::from(span.guard_ms);
-    let expected_fits = sum_u128 <= u128::from(until_ms);
+    let expected_fits = span.start_ms < until_ms && sum_u128 <= u128::from(until_ms);
 
     assert!(span.fits_until(until_ms) == expected_fits);
 
@@ -293,8 +293,12 @@ fn proof_window_span_fits_until_and_lease_fits_span() {
         "span_u64_overflow_rejected"
     );
     kani::cover!(
-        !expected_fits && sum_u128 <= u128::from(u64::MAX),
+        !expected_fits && span.start_ms < until_ms && sum_u128 <= u128::from(u64::MAX),
         "span_exceeds_until_ms_rejected"
+    );
+    kani::cover!(
+        !expected_fits && span.start_ms == until_ms && span.duration_ms == 0 && span.guard_ms == 0,
+        "span_start_at_until_ms_rejected"
     );
     kani::cover!(
         expected_fits && sum_u128 == u128::from(until_ms),
