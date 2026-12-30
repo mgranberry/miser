@@ -8,7 +8,7 @@ Follows the [workspace guardrails](AGENTS.md#2-anti-apotheosis--self-maintaining
 
 ## Ownership & Responsibility Registry
 
-`miser::timer::DeadlineSlot<K>` (and `ArmedTimerGuard<Id>`), `miser::lease::{LeaseSlot<L>, WindowLease<K, L>}`, `miser::table::{BoundedTable, BoundedSet}`, `miser::handoff::{SleepHold, VolatileState}`, and `miser::scavenge::ScavengeSession` (`AdcGuard`, `DividerGuard`, `OcvGuard`) own volatile deadlines, timed resource leases, priority-isolated tables, structural sleep-hold folding, and centralized BLE/panel forced-awake SAR ADC scavenging + quiet-window OCV battery sampling. See `formal/quint/*.qnt`, `crates/miser/tests/*_itf_conformance.rs`, and `crates/miser/src/kani_proofs/primitives.rs`.
+`miser::timer::DeadlineSlot<K>` (and `ArmedTimerGuard<Id>`), `miser::lease::{LeaseSlot<L>, WindowLease<K, L>, WindowSpan}`, `miser::table::{BoundedTable, BoundedSet}`, `miser::handoff::{SleepHold, VolatileState}`, and `miser::scavenge::ScavengeSession` (`AdcGuard`, `DividerGuard`, `OcvGuard`) own volatile deadlines, timed resource leases, priority-isolated tables, structural sleep-hold folding, and centralized BLE/panel forced-awake SAR ADC scavenging + quiet-window OCV battery sampling. See `formal/quint/*.qnt`, `crates/miser/tests/*_itf_conformance.rs`, and `crates/miser/src/kani_proofs/primitives.rs`.
 
 | Layer | Workspace Crate | Authoritative Docs | Safety & Dependency Boundary | Primary Downstream Consumers |
 | --- | --- | --- | --- | --- |

@@ -2321,3 +2321,60 @@ fn nist_health_monitor_rct_apt_and_verified_crypto_typestate() {
     ok_crypto.fill_bytes(&mut kbuf).unwrap();
     assert_eq!(kbuf, [10, 20, 30, 40]);
 }
+
+#[test]
+fn window_span_fits_until_and_lease_fits_span() {
+    use crate::lease::{WindowLease, WindowSpan};
+
+    // 1. Exact boundary and +1 overflow past until_ms
+    let exact = WindowSpan {
+        start_ms: 100,
+        duration_ms: 50,
+        guard_ms: 10,
+    };
+    assert!(exact.fits_until(160));
+    assert!(!exact.fits_until(159));
+
+    let over_by_one = WindowSpan {
+        start_ms: 100,
+        duration_ms: 50,
+        guard_ms: 11,
+    };
+    assert!(!over_by_one.fits_until(160));
+
+    // 2. u64::MAX overflow in either addition fails closed
+    assert!(!WindowSpan {
+        start_ms: u64::MAX,
+        duration_ms: 1,
+        guard_ms: 0,
+    }
+    .fits_until(u64::MAX));
+    assert!(!WindowSpan {
+        start_ms: u64::MAX - 5,
+        duration_ms: 5,
+        guard_ms: 1,
+    }
+    .fits_until(u64::MAX));
+    assert!(WindowSpan {
+        start_ms: u64::MAX - 5,
+        duration_ms: 3,
+        guard_ms: 2,
+    }
+    .fits_until(u64::MAX));
+
+    // 3. WindowLease::fits_span rejects Idle and PendingReap, accepts only Open
+    let mut win: WindowLease<u8, u16> = WindowLease::idle();
+    assert!(!win.fits_span(exact));
+
+    win.open_until_with(160, 1, 42, |_, _| true).unwrap();
+    assert!(win.fits_span(exact));
+    assert!(!win.fits_span(over_by_one));
+
+    // Transition to PendingReap (reap fails) -> fits_span must return false
+    assert!(!win.close_if_due(160, 1, Err));
+    assert!(win.is_pending_reap());
+    assert!(!win.fits_span(exact));
+
+    assert_eq!(win.poll_reap(|_| Ok(())), crate::handoff::SleepHold::Idle);
+    assert!(win.is_idle());
+}

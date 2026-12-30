@@ -486,6 +486,38 @@ pub enum WindowOpenError<E> {
     OpenFailed(E),
 }
 
+/// A half-open time span `[start_ms, start_ms + duration_ms + guard_ms)` checked
+/// against a [`WindowLease`] deadline (`until_ms`).
+///
+/// Named fields prevent callers from transposing `start_ms`, `duration_ms`, and `guard_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSpan {
+    /// Start timestamp of the operation in milliseconds.
+    pub start_ms: u64,
+    /// Active duration of the operation in milliseconds.
+    pub duration_ms: u64,
+    /// Trailing safety/turnaround guard margin in milliseconds.
+    pub guard_ms: u64,
+}
+
+impl WindowSpan {
+    /// Returns `true` iff `start_ms + duration_ms + guard_ms` does not overflow `u64`
+    /// and the end timestamp `end_ms <= until_ms` (i.e. the half-open span
+    /// `[start_ms, end_ms)` fits completely within `[0, until_ms)`).
+    ///
+    /// Returns `false` on any `u64` addition overflow or if `end_ms > until_ms`.
+    #[must_use]
+    pub const fn fits_until(self, until_ms: u64) -> bool {
+        let Some(after_dur) = self.start_ms.checked_add(self.duration_ms) else {
+            return false;
+        };
+        let Some(end_ms) = after_dur.checked_add(self.guard_ms) else {
+            return false;
+        };
+        end_ms <= until_ms
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum WindowPhase<K, L> {
     Idle,
@@ -605,6 +637,19 @@ impl<K, L> WindowLease<K, L> {
         match self.phase {
             WindowPhase::Open { until_ms, .. } => Some(until_ms),
             _ => None,
+        }
+    }
+
+    /// Returns `true` iff this window is currently `Open` and `span` fits completely
+    /// before its `until_ms` deadline (`span.fits_until(until_ms)`).
+    ///
+    /// Returns `false` when `Idle`, `PendingReap`, on `u64` overflow, or if
+    /// `span.start_ms + span.duration_ms + span.guard_ms > until_ms`.
+    #[must_use]
+    pub const fn fits_span(&self, span: WindowSpan) -> bool {
+        match self.phase {
+            WindowPhase::Open { until_ms, .. } => span.fits_until(until_ms),
+            WindowPhase::Idle | WindowPhase::PendingReap { .. } => false,
         }
     }
 

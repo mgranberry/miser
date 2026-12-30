@@ -6,7 +6,7 @@
 //! - `ScavengeSession` (ESP32-C3 `NoLightSleep` SAR ADC, decoupled `DividerGuard`, BLE headroom aging `<= 254`, OCV droop holdoff)
 
 use crate::handoff::SleepHold;
-use crate::lease::{LeaseSlot, WindowLease, WindowOpenError};
+use crate::lease::{LeaseSlot, WindowLease, WindowOpenError, WindowSpan};
 use crate::scavenge::{
     AdcTask, BatterySkipReason, PowerState, ScavengeConfig, ScavengeSession, WakeSource,
 };
@@ -255,6 +255,51 @@ fn proof_window_lease_atomic_open_rollback_and_pending_reap() {
         "pending_reap_retried"
     );
     kani::cover!(timer_ok && open_ok && first_reap_ok, "clean_due_close");
+}
+
+#[kani::proof]
+fn proof_window_span_fits_until_and_lease_fits_span() {
+    let until_ms: u64 = kani::any();
+    let span = WindowSpan {
+        start_ms: kani::any(),
+        duration_ms: kani::any(),
+        guard_ms: kani::any(),
+    };
+
+    let sum_u128 =
+        u128::from(span.start_ms) + u128::from(span.duration_ms) + u128::from(span.guard_ms);
+    let expected_fits = sum_u128 <= u128::from(until_ms);
+
+    assert!(span.fits_until(until_ms) == expected_fits);
+
+    let mut win: WindowLease<u8, u8> = WindowLease::idle();
+    // Idle always rejects
+    assert!(!win.fits_span(span));
+
+    // Open delegates to fits_until(until_ms)
+    let _ = win.open_until_with(until_ms, 1, 7, |_, _| true);
+    assert!(win.fits_span(span) == expected_fits);
+
+    // PendingReap always rejects
+    assert!(!win.force_close(Err));
+    assert!(win.is_pending_reap());
+    assert!(!win.fits_span(span));
+
+    assert!(win.force_close(|_| Ok(())));
+
+    kani::cover!(expected_fits, "span_fits_open_window");
+    kani::cover!(
+        !expected_fits && sum_u128 > u128::from(u64::MAX),
+        "span_u64_overflow_rejected"
+    );
+    kani::cover!(
+        !expected_fits && sum_u128 <= u128::from(u64::MAX),
+        "span_exceeds_until_ms_rejected"
+    );
+    kani::cover!(
+        expected_fits && sum_u128 == u128::from(until_ms),
+        "span_exact_boundary_fits"
+    );
 }
 
 #[kani::proof]
