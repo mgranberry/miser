@@ -5,5 +5,6 @@ mod crypto;
 mod primitives;
 mod retention;
 mod sleep;
+mod slot_jitter_watermark;
 mod storage;
 mod wake_hooks;

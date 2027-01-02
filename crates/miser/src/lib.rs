@@ -18,6 +18,8 @@
 //! - [`pins`] — O(1) `PinReservationSet` (`PIN_UNUSED = 0xFF`)
 //! - [`lease`] — zero-`unsafe` `ExclusiveOwner`, `LocalExclusiveOwner`, `PortableExclusiveOwner`
 //! - [`claim_window`] — move-only `NonZeroU32` `ClaimToken` & `ClaimWindow`
+//! - [`slot_jitter`] — physics-derived `SlotJitterWindow` deterministic guarded slot stagger
+//! - [`watermark`] — `#[repr(transparent)]` monotonic zero-skip `ContiguousWatermark`
 //! - [`storage`] — streaming CRC-16/CCITT-FALSE, checked TLV cursors, 3-sector NOR A/B store & `BootLog`
 
 pub mod battery;
@@ -35,11 +37,13 @@ pub mod rtc_margin;
 pub mod scavenge;
 pub mod sleep_lock;
 pub mod sleep_plan;
+pub mod slot_jitter;
 pub mod storage;
 pub mod table;
 pub mod timer;
 pub mod tlv;
 pub mod wake_hooks;
+pub mod watermark;
 
 #[cfg(kani)]
 mod kani_proofs;

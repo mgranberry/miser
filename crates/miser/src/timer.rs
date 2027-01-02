@@ -581,3 +581,157 @@ impl DeadlineSlot<()> {
         self.take_due(now_ms, ())
     }
 }
+
+/// Niche-optimized 8-byte optional millisecond deadline (`Option<NonZeroU64>`).
+///
+/// Replaces `0`-sentinel `u64` timestamps with `0 B` SRAM overhead while making
+/// "unset" vs. "armed" explicit in the type system.
+///
+/// ```
+/// use miser::timer::NonZeroDeadline;
+///
+/// assert_eq!(core::mem::size_of::<NonZeroDeadline>(), core::mem::size_of::<u64>());
+/// let mut d = NonZeroDeadline::NONE;
+/// assert!(d.is_none());
+/// assert!(!d.is_due(0));
+/// d.set(500);
+/// assert!(d.is_active(499));
+/// assert!(!d.is_due(499));
+/// assert!(d.is_due(500));
+/// d.clear();
+/// assert_eq!(d.raw_or_zero(), 0);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct NonZeroDeadline(Option<core::num::NonZeroU64>);
+
+impl NonZeroDeadline {
+    /// Unset deadline (`None`).
+    pub const NONE: Self = Self(None);
+
+    /// Construct from a raw `u64` timestamp (`0` maps to [`Self::NONE`]).
+    #[inline]
+    pub const fn from_raw(ms: u64) -> Self {
+        Self(core::num::NonZeroU64::new(ms))
+    }
+
+    /// Construct from a non-zero timestamp.
+    #[inline]
+    pub const fn from_nonzero(ms: core::num::NonZeroU64) -> Self {
+        Self(Some(ms))
+    }
+
+    /// Return the armed deadline timestamp, or `None` if unset.
+    #[inline]
+    pub const fn get(self) -> Option<u64> {
+        match self.0 {
+            Some(d) => Some(d.get()),
+            None => None,
+        }
+    }
+
+    /// Return the armed [`core::num::NonZeroU64`] deadline, or `None` if unset.
+    #[inline]
+    pub const fn get_nonzero(self) -> Option<core::num::NonZeroU64> {
+        self.0
+    }
+
+    /// Return the raw timestamp, or `0` if unset.
+    #[inline]
+    pub const fn raw_or_zero(self) -> u64 {
+        match self.0 {
+            Some(d) => d.get(),
+            None => 0,
+        }
+    }
+
+    /// `true` if a deadline is armed.
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0.is_some()
+    }
+
+    /// `true` if no deadline is armed.
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0.is_none()
+    }
+
+    /// `true` if armed and `now_ms >= deadline`. Always `false` when unset.
+    #[inline]
+    pub const fn is_due(self, now_ms: u64) -> bool {
+        match self.0 {
+            Some(d) => now_ms >= d.get(),
+            None => false,
+        }
+    }
+
+    /// `true` if armed and `now_ms < deadline`. Always `false` when unset.
+    #[inline]
+    pub const fn is_active(self, now_ms: u64) -> bool {
+        match self.0 {
+            Some(d) => now_ms < d.get(),
+            None => false,
+        }
+    }
+
+    /// Set from a raw `u64` (`0` clears the deadline).
+    #[inline]
+    pub fn set(&mut self, ms: u64) {
+        self.0 = core::num::NonZeroU64::new(ms);
+    }
+
+    /// Set from a non-zero timestamp.
+    #[inline]
+    pub fn set_nonzero(&mut self, ms: core::num::NonZeroU64) {
+        self.0 = Some(ms);
+    }
+
+    /// Clear the deadline back to [`Self::NONE`].
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(test)]
+mod nonzero_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn niche_size_and_alignment_match_u64() {
+        assert_eq!(
+            core::mem::size_of::<NonZeroDeadline>(),
+            core::mem::size_of::<u64>()
+        );
+        assert_eq!(
+            core::mem::align_of::<NonZeroDeadline>(),
+            core::mem::align_of::<u64>()
+        );
+    }
+
+    #[test]
+    fn zero_maps_to_none_and_due_active_partition_armed_timestamps() {
+        let mut d = NonZeroDeadline::from_raw(0);
+        assert!(d.is_none());
+        assert!(!d.is_some());
+        assert_eq!(d.get(), None);
+        assert_eq!(d.raw_or_zero(), 0);
+        assert!(!d.is_due(0));
+        assert!(!d.is_due(u64::MAX));
+        assert!(!d.is_active(0));
+
+        d.set(1_000);
+        assert!(d.is_some());
+        assert_eq!(d.get(), Some(1_000));
+        assert_eq!(d.raw_or_zero(), 1_000);
+        assert!(d.is_active(999));
+        assert!(!d.is_due(999));
+        assert!(!d.is_active(1_000));
+        assert!(d.is_due(1_000));
+        assert!(d.is_due(u64::MAX));
+
+        d.clear();
+        assert!(d.is_none());
+    }
+}
