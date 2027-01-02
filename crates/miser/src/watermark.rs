@@ -1,18 +1,21 @@
 //! Monotonic contiguous sync watermark (`#![no_std]`, zero-heap, `#![forbid(unsafe_code)]`).
 //!
 //! `ContiguousWatermark` is a `#[repr(transparent)]` `u32` cursor whose [`ContiguousWatermark::advance`]
-//! method structurally cannot jump past an unsent/skipped sequence number or exceed `head_seq`.
+//! method advances within caller-reported packing bounds for one non-wrapping sequence epoch.
 
 /// Typed inputs for [`ContiguousWatermark::advance`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatermarkAdvanceSpec {
+    /// Current head in the same sequence epoch.
     pub head_seq: u32,
+    /// Highest sequence packed for the update.
     pub packed_max_seq: u32,
+    /// First gap in the packed range, if any. The caller must report the earliest gap.
     pub first_skipped_seq: Option<u32>,
 }
 
-/// Monotonic contiguous sync watermark (`0 B` overhead over `u32`) that structurally
-/// cannot skip past an unsent `seq` or advance past `head_seq`.
+/// Monotonic contiguous sync watermark (`0 B` overhead over `u32`) within one
+/// non-wrapping sequence epoch. Reset or restore the cursor when changing epochs.
 ///
 /// ```
 /// use miser::watermark::{ContiguousWatermark, WatermarkAdvanceSpec};
@@ -51,11 +54,12 @@ impl ContiguousWatermark {
     /// Reset the watermark to `0`.
     #[inline]
     pub fn reset(&mut self) {
-        self.0 = 0;
+        *self = Self::ZERO;
     }
 
     /// Advance monotonically through `spec.packed_max_seq` without ever skipping
-    /// `spec.first_skipped_seq` or exceeding `spec.head_seq`.
+    /// `spec.first_skipped_seq` or exceeding `spec.head_seq`. Returns the retained cursor
+    /// when a cap is at or below it, including when the supplied head has moved backward.
     #[inline]
     pub fn advance(&mut self, spec: WatermarkAdvanceSpec) -> u32 {
         let capped = match spec.first_skipped_seq {
